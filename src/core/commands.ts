@@ -9,6 +9,8 @@ import {
 } from '../plugins/daily-spark.js'
 import type { GatewayLike, HistoryMessage, PeerInfo } from '../types.js'
 import type { MessageBus } from './bus.js'
+import { formatDynamicCard } from './dynamic-card.js'
+import { parseCommentCard } from './share-media.js'
 import type { BridgeStore } from './store.js'
 
 export interface SlashCommandMeta {
@@ -73,6 +75,8 @@ function formatHistoryMessage(m: HistoryMessage, ownerUid: string, peerLabel: st
   const timeStr = ts ? formatLocalDateTime(ts, tzOffsetHours).slice(5, 16) : '--:--'
   const who = String(m.senderUid) === String(ownerUid) ? '我' : peerLabel
   let text = String(m.content || '')
+  const card = parseCommentCard(text)?.title ?? formatDynamicCard(text, String(m.senderUid) === String(ownerUid))
+  if (card) return `[${timeStr}] ${who}: ${card.replaceAll('\n', ' ').slice(0, 120)}`
   try {
     const obj = JSON.parse(text) as {
       text?: string

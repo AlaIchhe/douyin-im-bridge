@@ -97,7 +97,15 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ---
 
-## 6. Transitive & Container Runtime Components
+## 6. HEIC comment image conversion
+
+- **`heic-convert`** and **`heic-decode`** (ISC) — convert HEIC comments to JPEG for QQ.
+- **`libheif-js`** (LGPL-3.0) — HEIF decoder, distributed as a separate npm dependency. [Source and license](https://github.com/catdad-experiments/libheif-js).
+- **`jpeg-js`** (BSD-3-Clause) — JPEG encoding.
+
+---
+
+## 7. Transitive & Container Runtime Components
 
 - **`protobufjs`** (BSD-3-Clause, Copyright (c) 2016 Daniel Wirtz) — transitive dependency of `@alemonjs/douyin`.
 - **OneBot v11 Protocol Specification** (CC-BY-4.0 / open community specification, https://onebot.dev/) — protocol interface implemented in `src/adapters/onebot11.mjs`.

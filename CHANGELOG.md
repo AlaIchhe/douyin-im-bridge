@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-29
+
+### Added
+- Shared comments now show the author, comment text and original post link when available. With `adapters.qqOfficial.shareMediaAutoSend` enabled, QQ receives the comment image instead of the parent video. HEIC comment images are converted to JPEG.
+- Show readable summaries for shared comments, dynamic cards and spark companion invitations in forwarded messages and `/history`. Invitations still require action in Douyin.
+
+### Fixed
+- Recognize dynamic video shares (`11054`) before applying the generic card fallback, so QQ can forward the video and its link.
+- Preserve bracketed card labels such as `[分享视频]` and distinguish HEIC images from MP4 files.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

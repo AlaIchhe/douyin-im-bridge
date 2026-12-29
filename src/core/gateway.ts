@@ -14,6 +14,7 @@ import type {
   PeerInfo,
 } from '../types.js'
 import type { MessageBus } from './bus.js'
+import { formatDynamicCard } from './dynamic-card.js'
 import { parseShareCardMetadata, resolveShareMedia } from './share-media.js'
 import type { BridgeStore } from './store.js'
 import { type CdpInspectResult, inspectCdpSession, sendViaWebCdp } from './web-driver.js'
@@ -110,8 +111,9 @@ export class DouyinGateway implements GatewayLike {
     let videoUrl = ''
     const contentStr = String(raw.content || '')
     const msgType = raw.msgType ?? raw.messageType ?? 7
+    const dynamicCard = formatDynamicCard(contentStr)
     try {
-      text = displayText(contentStr, msgType) || ''
+      text = dynamicCard ?? (displayText(contentStr, msgType) || '')
     } catch {
       text = ''
     }
@@ -125,9 +127,9 @@ export class DouyinGateway implements GatewayLike {
     }
     const shareCard = parseShareCardMetadata(contentStr, msgType, text)
     if (shareCard) {
-      if (!text || text === '[分享作品]') text = shareCard.title
+      if (shareCard.comment || dynamicCard || msgType === 110 || !text || text === '[分享作品]') text = shareCard.title
       videoUrl = shareCard.link
-    } else {
+    } else if (!dynamicCard) {
       const itemId = contentStr.match(/"(?:itemId|item_id)"\s*:\s*"?(\d{10,25})"?/)?.[1]
       if (itemId) {
         videoUrl = `https://www.douyin.com/video/${itemId}`

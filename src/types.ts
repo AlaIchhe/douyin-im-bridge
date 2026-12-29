@@ -13,6 +13,7 @@ export interface PeerInfo {
 }
 
 export interface ShareCardInfo {
+  comment?: { id: string; imageUrls: string[] }
   itemId: string
   title: string
   link: string

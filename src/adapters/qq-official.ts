@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import http, { type Server } from 'node:http'
+import path from 'node:path'
 import {
   ApiClient,
   ChunkedMediaApi,
@@ -9,6 +10,7 @@ import {
 } from '@tencent-connect/qqbot-nodejs/protocol'
 import WebSocket, { type RawData } from 'ws'
 import type { QqOfficialAdapterConfig } from '../config.js'
+import { downloadCommentImage } from '../core/share-media.js'
 import type { FetchLike, InboundEvent, SystemAlert } from '../types.js'
 import { BaseAdapter, type BaseAdapterOptions } from './base.js'
 
@@ -614,10 +616,13 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
 
   async #maybeSendShareMedia(event: InboundEvent): Promise<void> {
     if (!this.config.shareMediaAutoSend) return
-    const itemId = event.shareCard?.itemId
-    if (!itemId || !this.gateway.downloadShareMedia) return
+    const card = event.shareCard
+    if (!card) return
+    const { itemId } = card
     try {
-      const media = await this.gateway.downloadShareMedia(itemId)
+      const media = card.comment
+        ? await downloadCommentImage(card, path.join(this.rootConfig.dataDir || './data', 'share-media'))
+        : await this.gateway.downloadShareMedia?.(itemId)
       if (!media || media.files.length === 0) return
       for (const file of media.files) {
         const kind: QqMediaKind = file.kind === 'video' ? 'video' : file.kind === 'image' ? 'image' : 'file'

@@ -46,6 +46,36 @@ export function isAllowedDouyinMediaUrl(rawUrl: string): boolean {
   return MEDIA_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))
 }
 
+export function parseCommentCard(content: string, messageType?: number): ShareCardInfo | null {
+  if (messageType !== 105 && !content.includes('10500')) return null
+  let value: Record<string, unknown> | null
+  try {
+    value = asRecord(JSON.parse(content))
+  } catch {
+    return null
+  }
+  if (!value || (messageType !== 105 && Number(value.aweType) !== 10500)) return null
+  const itemId = content.match(/"(?:itemId|item_id)"\s*:\s*"?(\d{10,25})\b/)?.[1] ?? ''
+  const id = content.match(/"comment_id"\s*:\s*"?(\d{10,25})\b/)?.[1] ?? ''
+  const imageUrls = allowedUrlsFromAddress(value.comment_url).slice(0, 3)
+  const author = typeof value.comment_user_name === 'string' ? value.comment_user_name.trim().slice(0, 80) : ''
+  const body = [value.comment, value.audio_text].find((v): v is string => typeof v === 'string' && !!v.trim())?.trim()
+  const title = [
+    `💬 分享评论${author ? ` · ${author}` : ''}`,
+    body?.slice(0, 1500),
+    imageUrls.length ? '[图片评论]' : !body ? '请到抖音查看原评论' : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+  return {
+    itemId,
+    title,
+    link: itemId ? `${SHARE_PAGE_PREFIX}${itemId}` : '',
+    messageType: 105,
+    comment: { id, imageUrls },
+  }
+}
+
 /**
  * Extract share-card metadata from the raw Douyin content JSON.
  * Real share cards use camelCase `itemId` (messageType 8/77, aweType 800),
@@ -53,6 +83,8 @@ export function isAllowedDouyinMediaUrl(rawUrl: string): boolean {
  */
 export function parseShareCardMetadata(content: string, messageType: number, fallbackTitle = ''): ShareCardInfo | null {
   if (!content) return null
+  const comment = parseCommentCard(content, messageType)
+  if (comment) return comment
   let value: Record<string, unknown> | null = null
   try {
     value = asRecord(JSON.parse(content))
@@ -61,22 +93,30 @@ export function parseShareCardMetadata(content: string, messageType: number, fal
   }
   if (!value) return null
   const aweType = Number(value.aweType ?? value.awe_type ?? 0)
-  const isShare = messageType === 8 || messageType === 77 || aweType === 800
+  const dynamicVideo =
+    aweType === 11054 && (messageType === 110 || asRecord(value.im_dynamic_patch)?.card_key === 'msg_video')
+  const isShare = messageType === 8 || messageType === 77 || aweType === 800 || dynamicVideo
   if (!isShare) return null
 
   // Prefer a regex match on the raw JSON to avoid precision loss for 19-digit ids
   // parsed through JSON numbers, and to support both camelCase and snake_case.
   const itemId =
-    content.match(/"(?:itemId|item_id)"\s*:\s*"?(\d{10,25})"?/)?.[1] ??
-    (typeof value.itemId === 'string' || typeof value.itemId === 'number'
-      ? String(value.itemId)
-      : typeof value.item_id === 'string' || typeof value.item_id === 'number'
-        ? String(value.item_id)
-        : '')
+    dynamicVideo && typeof value.item_id === 'string'
+      ? value.item_id
+      : (content.match(/"(?:itemId|item_id)"\s*:\s*"?(\d{10,25})"?/)?.[1] ??
+        (typeof value.itemId === 'string' || typeof value.itemId === 'number'
+          ? String(value.itemId)
+          : typeof value.item_id === 'string' || typeof value.item_id === 'number'
+            ? String(value.item_id)
+            : ''))
   if (!/^\d{10,25}$/.test(itemId)) return null
 
+  const description =
+    dynamicVideo && typeof value.description === 'string'
+      ? value.description.replace(/^\[分享视频\]/, '').trim() || '[分享视频]'
+      : undefined
   const title =
-    String(value.content_title ?? value.title ?? value.aweme_title ?? fallbackTitle ?? '')
+    String(value.content_title ?? value.title ?? value.aweme_title ?? description ?? fallbackTitle ?? '')
       .trim()
       .slice(0, 300) || itemId
   return {
@@ -109,6 +149,8 @@ export function sniffMediaType(buf: Uint8Array): {
     if (sig === 'GIF87a' || sig === 'GIF89a') return { ext: '.gif', mime: 'image/gif', kind: 'image' }
   }
   if (b.length >= 8 && b.subarray(4, 8).toString('latin1') === 'ftyp') {
+    if (['heic', 'heix', 'hevc', 'hevx', 'mif1'].includes(b.toString('latin1', 8, 12)))
+      return { ext: '.heic', mime: 'image/heic', kind: 'image' }
     return { ext: '.mp4', mime: 'video/mp4', kind: 'video' }
   }
   return null
@@ -242,6 +284,40 @@ async function fetchLimited(
     }
   }
   throw new Error('too many media redirects')
+}
+
+export async function downloadCommentImage(
+  card: ShareCardInfo,
+  outputDir: string,
+): Promise<DownloadedShareMedia | null> {
+  const comment = card.comment
+  if (!comment?.imageUrls.length) return null
+  if (!/^\d{10,25}$/.test(comment.id)) throw new Error('invalid comment ID')
+  for (const url of comment.imageUrls.slice(0, 3)) {
+    let buffer: Buffer
+    try {
+      buffer = (await fetchLimited(url, MAX_IMAGE_BYTES, 20000, {})).buffer
+    } catch {
+      continue
+    }
+    let type = sniffMediaType(buffer)
+    if (type?.mime === 'image/heic') {
+      const { default: convert } = await import('heic-convert')
+      buffer = Buffer.from(await convert({ buffer, format: 'JPEG', quality: 0.92 }))
+      type = sniffMediaType(buffer)
+    }
+    if (type?.kind !== 'image' || buffer.length > MAX_IMAGE_BYTES) continue
+    const dir = path.join(outputDir, 'comments')
+    await fs.promises.mkdir(dir, { recursive: true })
+    const file = path.join(dir, comment.id + type.ext)
+    await fs.promises.writeFile(file, buffer, { mode: 0o600 })
+    return {
+      itemId: card.itemId,
+      kind: 'images',
+      files: [{ kind: 'image', path: file, size: buffer.length, mime: type.mime }],
+    }
+  }
+  throw new Error('comment image unavailable')
 }
 
 export interface ResolveShareMediaOptions {

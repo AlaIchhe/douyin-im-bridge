@@ -1,6 +1,6 @@
 {
   "name": "douyin-im-bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Decoupled bidirectional Douyin IM Gateway (Hybrid Protocol Inbound + Chrome CDP Outbound) with multi-platform adapters (Telegram, Discord, OneBot v11, Feishu, QQ, Webhook/WS) and extensible plugins.",
   "author": "AlaIchhe",
   "license": "MIT",
@@ -77,12 +77,14 @@
   "dependencies": {
     "@alemonjs/douyin": "^2.1.2",
     "@tencent-connect/qqbot-nodejs": "^1.1.0",
+    "heic-convert": "^2.1.0",
     "playwright-core": "^1.66.1",
     "ws": "^8.18.1",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
+    "@types/heic-convert": "^2.1.1",
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.1",
     "typescript": "^7.1.2",

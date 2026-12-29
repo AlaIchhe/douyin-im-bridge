@@ -2,6 +2,45 @@ import { describe, expect, it } from 'vitest'
 import { isAllowedDouyinMediaUrl, parseShareCardMetadata, sniffMediaType } from '../src/core/share-media.js'
 
 describe('Douyin share-card parsing', () => {
+  it('distinguishes image comments from the parent video and its thumbnail', () => {
+    const url = 'https://p11-sign.douyinpic.com/comment'
+    const card = parseShareCardMetadata(
+      JSON.stringify({
+        aweType: 10500,
+        itemId: '1234567890123456789',
+        comment_id: '2234567890123456789',
+        comment_user_name: 'Alice',
+        comment: '',
+        comment_url: { url_list: [url, 'https://example.org/image'] },
+        content_thumb: { url_list: ['https://p11-sign.douyinpic.com/video'] },
+      }),
+      105,
+    )
+    expect(card?.title).toBe('💬 分享评论 · Alice\n[图片评论]')
+    expect(card?.comment?.imageUrls).toEqual([url])
+    expect(sniffMediaType(Buffer.from('0000001c6674797068656963', 'hex'))?.mime).toBe('image/heic')
+  })
+  it('keeps text comments readable without triggering video downloads', () => {
+    const card = parseShareCardMetadata('{"aweType":10500,"comment":"文字评论","itemId":1234567890123456789}', 105)
+    expect(card?.title).toContain('文字评论')
+    expect(card?.comment?.imageUrls).toEqual([])
+    expect(card?.itemId).toBe('1234567890123456789')
+  })
+  it('recognizes dynamic video cards, not invitations with nested item IDs', () => {
+    const content = JSON.stringify({
+      aweType: 11054,
+      im_dynamic_patch: { card_key: 'msg_video' },
+      description: '[分享视频]示例',
+      item_id: '1234567890123456789',
+    })
+    expect(parseShareCardMetadata(content, 110)).toMatchObject({
+      title: '示例',
+      link: 'https://www.douyin.com/video/1234567890123456789',
+    })
+    expect(
+      parseShareCardMetadata('{"aweType":110430,"im_dynamic_patch":{"item_id":"1234567890123456789"}}', 110),
+    ).toBeNull()
+  })
   it('extracts camelCase itemId and content_title from messageType 8/77 cards', () => {
     const content = JSON.stringify({
       aweType: 800,
