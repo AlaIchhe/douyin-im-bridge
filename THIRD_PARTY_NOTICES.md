@@ -90,7 +90,14 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ---
 
-## 5. Transitive & Container Runtime Components
+## 5. `@tencent-connect/qqbot-nodejs` (MIT License)
+
+- **Package**: https://www.npmjs.com/package/@tencent-connect/qqbot-nodejs
+- **Usage**: QQ Official Bot media types and chunked uploads for large attachments.
+
+---
+
+## 6. Transitive & Container Runtime Components
 
 - **`protobufjs`** (BSD-3-Clause, Copyright (c) 2016 Daniel Wirtz) — transitive dependency of `@alemonjs/douyin`.
 - **OneBot v11 Protocol Specification** (CC-BY-4.0 / open community specification, https://onebot.dev/) — protocol interface implemented in `src/adapters/onebot11.mjs`.

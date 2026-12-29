@@ -1,22 +1,103 @@
+import fs from 'node:fs'
 import http, { type Server } from 'node:http'
+import {
+  ApiClient,
+  ChunkedMediaApi,
+  LARGE_FILE_THRESHOLD,
+  MediaFileType,
+  TokenManager,
+} from '@tencent-connect/qqbot-nodejs/protocol'
+import WebSocket, { type RawData } from 'ws'
 import type { QqOfficialAdapterConfig } from '../config.js'
 import type { FetchLike, InboundEvent, SystemAlert } from '../types.js'
 import { BaseAdapter, type BaseAdapterOptions } from './base.js'
 
+const QQ_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
+const QQ_API_BASE = 'https://api.sgroup.qq.com'
+const DEFAULT_INTENTS = 1 << 25 // GROUP_AND_C2C
+const MIN_HEARTBEAT_MS = 5_000
+const MAX_HEARTBEAT_MS = 300_000
+const DEFAULT_HEARTBEAT_MS = 41_250
+const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const
+const PASSIVE_REPLY_TTL_MS = 270_000 // 4.5 min (QQ C2C passive reply window is 5 min)
+const PASSIVE_REPLY_MAX_SEQ = 5
+const MAX_TRACKED_MSG_SEQS = 200
+const QQ_MEDIA_UPLOAD_TIMEOUT_MS = 120_000
+const QQ_MEDIA_MAX_BYTES: Record<QqMediaKind, number> = {
+  image: 28 * 1024 * 1024,
+  video: 95 * 1024 * 1024,
+  file: 95 * 1024 * 1024,
+}
+
+type QqMediaKind = 'video' | 'image' | 'file'
+const QQ_MEDIA_FILE_TYPES: Record<QqMediaKind, MediaFileType> = {
+  image: MediaFileType.IMAGE,
+  video: MediaFileType.VIDEO,
+  file: MediaFileType.FILE,
+}
+
+const GatewayOp = {
+  DISPATCH: 0,
+  HEARTBEAT: 1,
+  IDENTIFY: 2,
+  RESUME: 6,
+  RECONNECT: 7,
+  INVALID_SESSION: 9,
+  HELLO: 10,
+  HEARTBEAT_ACK: 11,
+} as const
+
+const FATAL_SESSION_CLOSE_CODES = new Set([4004, 4006, 4007, 4009])
+
 export interface QqC2CEvent {
   id?: string
-  author?: { user_openid?: string }
+  author?: { id?: string; user_openid?: string }
   content?: string
+  message_reference?: { message_id?: string }
+}
+
+interface QqGatewayPacket {
+  op?: number
+  s?: number | null
+  t?: string
+  d?: unknown
+}
+
+interface PassiveReplySlot {
+  msgId: string
+  receivedAt: number
+  usedCount: number
+}
+
+function decodeWsData(raw: RawData): string {
+  if (typeof raw === 'string') return raw
+  if (Buffer.isBuffer(raw)) return raw.toString('utf8')
+  if (Array.isArray(raw)) return Buffer.concat(raw).toString('utf8')
+  return Buffer.from(raw).toString('utf8')
 }
 
 /**
- * Bidirectional QQ Official Bot Adapter (bots.qq.com AppAccessToken + C2C Private API).
+ * Bidirectional QQ Official Bot Adapter
+ * (bots.qq.com AppAccessToken + Official WebSocket Gateway + C2C Private API + optional HTTP callback).
  */
 export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
   private readonly fetchImpl: FetchLike
   private token = ''
   private expiry = 0
   private server: Server | null = null
+  private ws: WebSocket | null = null
+  private heartbeatTimer: NodeJS.Timeout | null = null
+  private reconnectTimer: NodeJS.Timeout | null = null
+  private awaitingHeartbeatAck = false
+  private sessionId: string | null = null
+  private seq: number | null = null
+  private reconnectAttempt = 0
+  private shouldRefreshToken = false
+  private connecting = false
+  private stopped = false
+  private chunkedMediaApi: ChunkedMediaApi | null = null
+  private readonly msgSeqMap = new Map<string, number>()
+  private readonly lastInboundByOpenid = new Map<string, PassiveReplySlot>()
   boundPort = 0
 
   constructor(opts: Omit<BaseAdapterOptions<QqOfficialAdapterConfig>, 'name'> & { fetchImpl?: FetchLike }) {
@@ -24,42 +105,424 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
     this.fetchImpl = opts.fetchImpl || fetch
   }
 
-  async #getAccessToken(): Promise<string> {
-    if (this.token && Date.now() < this.expiry) return this.token
-    const r = await this.fetchImpl('https://bots.qq.com/app/getAppAccessToken', {
+  async #getAccessToken(forceRefresh = false): Promise<string> {
+    if (!forceRefresh && this.token && Date.now() < this.expiry) return this.token
+    const r = await this.fetchImpl(QQ_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ appId: this.config.appId, clientSecret: this.config.secret }),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(12_000),
     })
-    const data = (await r.json()) as { access_token?: string; expires_in?: number }
+    const data = (await r.json()) as { access_token?: string; expires_in?: number | string }
     if (!r.ok || !data.access_token) {
       throw new Error(`QQ token failed: ${r.status}`)
     }
     this.token = data.access_token
-    this.expiry = Date.now() + (Number(data.expires_in || 600) - 60) * 1000
+    const ttlSec = Math.max(30, Number(data.expires_in || 600) - 60)
+    this.expiry = Date.now() + ttlSec * 1000
     return this.token
   }
 
-  async sendC2C(openid: string, content: string, msgId?: string): Promise<{ id?: string }> {
-    const token = await this.#getAccessToken()
-    const payload: Record<string, unknown> = { msg_type: 0, content }
-    if (msgId) payload.msg_id = msgId
-    const r = await this.fetchImpl(`https://api.sgroup.qq.com/v2/users/${encodeURIComponent(openid)}/messages`, {
+  async #getGatewayUrl(token: string): Promise<string> {
+    if (this.config.gatewayUrl) return this.config.gatewayUrl
+    const r = await this.fetchImpl(`${QQ_API_BASE}/gateway`, {
+      method: 'GET',
+      headers: {
+        Authorization: `QQBot ${token}`,
+        'X-Union-Appid': String(this.config.appId),
+      },
+      signal: AbortSignal.timeout(12_000),
+    })
+    const data = (await r.json()) as { url?: string; message?: string }
+    if (!r.ok || !data.url) {
+      throw new Error(`QQ getGateway failed: ${r.status}${data.message ? ` (${data.message})` : ''}`)
+    }
+    return data.url
+  }
+
+  #nextMsgSeq(msgId: string): number {
+    const next = (this.msgSeqMap.get(msgId) ?? 0) + 1
+    if (this.msgSeqMap.size >= MAX_TRACKED_MSG_SEQS && !this.msgSeqMap.has(msgId)) {
+      const oldest = this.msgSeqMap.keys().next().value
+      if (oldest) this.msgSeqMap.delete(oldest)
+    }
+    this.msgSeqMap.set(msgId, next)
+    return next
+  }
+
+  #recordInboundSlot(openid: string, msgId: string): void {
+    this.lastInboundByOpenid.set(openid, {
+      msgId,
+      receivedAt: Date.now(),
+      usedCount: 0,
+    })
+  }
+
+  async #postC2CPayload(
+    openid: string,
+    payload: Record<string, unknown>,
+    msgId?: string,
+    retriedAuth = false,
+  ): Promise<{ id?: string }> {
+    const token = await this.#getAccessToken(retriedAuth)
+    const body: Record<string, unknown> = { ...payload }
+    if (msgId) {
+      body.msg_id = msgId
+      body.msg_seq = this.#nextMsgSeq(msgId)
+    }
+    const r = await this.fetchImpl(`${QQ_API_BASE}/v2/users/${encodeURIComponent(openid)}/messages`, {
       method: 'POST',
       headers: {
         Authorization: `QQBot ${token}`,
         'X-Union-Appid': String(this.config.appId),
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(12_000),
     })
-    const data = (await r.json()) as { id?: string }
+    if (r.status === 401 && !retriedAuth) {
+      this.token = ''
+      this.expiry = 0
+      return this.#postC2CPayload(openid, payload, msgId, true)
+    }
+    const text = await r.text()
+    let data: { id?: string; code?: number; message?: string } = {}
+    try {
+      data = text ? (JSON.parse(text) as typeof data) : {}
+    } catch {
+      data = {}
+    }
     if (!r.ok || !data.id) {
-      throw new Error(`QQ sendC2C failed: ${r.status}`)
+      const detail = data.message || (data.code != null ? `code=${data.code}` : text.slice(0, 120))
+      throw new Error(`QQ sendC2C failed: ${r.status}${detail ? ` (${detail})` : ''}`)
     }
     return data
+  }
+
+  #postC2C(openid: string, content: string, msgId?: string, retriedAuth = false): Promise<{ id?: string }> {
+    return this.#postC2CPayload(openid, { msg_type: 0, content }, msgId, retriedAuth)
+  }
+
+  #getChunkedMediaApi(): ChunkedMediaApi {
+    if (!this.chunkedMediaApi) {
+      this.chunkedMediaApi = new ChunkedMediaApi(new ApiClient(), new TokenManager())
+    }
+    return this.chunkedMediaApi
+  }
+
+  async sendC2C(openid: string, content: string, msgId?: string): Promise<{ id?: string }> {
+    if (msgId) {
+      const data = await this.#postC2C(openid, content, msgId)
+      const slot = this.lastInboundByOpenid.get(openid)
+      if (slot && slot.msgId === msgId) {
+        slot.usedCount += 1
+      }
+      return data
+    }
+
+    const slot = this.lastInboundByOpenid.get(openid)
+    if (slot && Date.now() - slot.receivedAt < PASSIVE_REPLY_TTL_MS && slot.usedCount < PASSIVE_REPLY_MAX_SEQ) {
+      try {
+        const data = await this.#postC2C(openid, content, slot.msgId)
+        slot.usedCount += 1
+        return data
+      } catch (err) {
+        this.lastInboundByOpenid.delete(openid)
+        this.log(
+          `[adapter:qqOfficial] passive reply slot expired/rejected, falling back to proactive push: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+
+    return this.#postC2C(openid, content)
+  }
+
+  async #uploadC2CMedia(
+    openid: string,
+    fileType: number,
+    fileData: string,
+    fileName?: string,
+    retriedAuth = false,
+  ): Promise<string> {
+    const token = await this.#getAccessToken(retriedAuth)
+    const body: Record<string, unknown> = { file_type: fileType, srv_send_msg: false, file_data: fileData }
+    if (fileType === QQ_MEDIA_FILE_TYPES.file && fileName) body.file_name = fileName
+    const r = await this.fetchImpl(`${QQ_API_BASE}/v2/users/${encodeURIComponent(openid)}/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: `QQBot ${token}`,
+        'X-Union-Appid': String(this.config.appId),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(QQ_MEDIA_UPLOAD_TIMEOUT_MS),
+    })
+    if (r.status === 401 && !retriedAuth) {
+      this.token = ''
+      this.expiry = 0
+      return this.#uploadC2CMedia(openid, fileType, fileData, fileName, true)
+    }
+    const text = await r.text()
+    let data: { file_info?: string; code?: number; message?: string } = {}
+    try {
+      data = text ? (JSON.parse(text) as typeof data) : {}
+    } catch {
+      data = {}
+    }
+    if (!r.ok || !data.file_info) {
+      const detail = data.message || (data.code != null ? `code=${data.code}` : text.slice(0, 120))
+      throw new Error(`QQ media upload failed: ${r.status}${detail ? ` (${detail})` : ''}`)
+    }
+    return data.file_info
+  }
+
+  async sendMediaC2C(
+    openid: string,
+    mediaPath: string,
+    mediaKind: QqMediaKind,
+    opts: { msgId?: string; content?: string; fileName?: string } = {},
+  ): Promise<{ id?: string; fileInfo: string }> {
+    const buffer = await fs.promises.readFile(mediaPath)
+    if (buffer.length === 0) throw new Error('QQ media file is empty')
+    if (buffer.length > QQ_MEDIA_MAX_BYTES[mediaKind]) {
+      throw new Error(`QQ ${mediaKind} exceeds the upload size limit`)
+    }
+    const fileName = opts.fileName ?? mediaPath.split(/[/\\]/).pop() ?? 'media'
+    const fileType = QQ_MEDIA_FILE_TYPES[mediaKind]
+    let fileInfo: string
+    if (buffer.length >= LARGE_FILE_THRESHOLD) {
+      const uploaded = await this.#getChunkedMediaApi().uploadChunked({
+        scope: 'c2c',
+        targetId: openid,
+        fileType,
+        source: { kind: 'buffer', buffer, fileName },
+        creds: { appId: this.config.appId, clientSecret: this.config.secret },
+        fileName,
+      })
+      fileInfo = uploaded.file_info
+    } else {
+      fileInfo = await this.#uploadC2CMedia(openid, fileType, buffer.toString('base64'), fileName)
+    }
+    const payload: Record<string, unknown> = { msg_type: 7, media: { file_info: fileInfo } }
+    if (opts.content) payload.content = opts.content
+
+    if (opts.msgId) {
+      const data = await this.#postC2CPayload(openid, payload, opts.msgId)
+      const slot = this.lastInboundByOpenid.get(openid)
+      if (slot && slot.msgId === opts.msgId) slot.usedCount += 1
+      return { ...data, fileInfo }
+    }
+
+    const slot = this.lastInboundByOpenid.get(openid)
+    if (slot && Date.now() - slot.receivedAt < PASSIVE_REPLY_TTL_MS && slot.usedCount < PASSIVE_REPLY_MAX_SEQ) {
+      try {
+        const data = await this.#postC2CPayload(openid, payload, slot.msgId)
+        slot.usedCount += 1
+        return { ...data, fileInfo }
+      } catch (err) {
+        this.lastInboundByOpenid.delete(openid)
+        this.log(
+          `[adapter:qqOfficial] passive media reply slot expired/rejected, falling back to proactive push: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+
+    const data = await this.#postC2CPayload(openid, payload)
+    return { ...data, fileInfo }
+  }
+
+  #clearHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+    this.awaitingHeartbeatAck = false
+  }
+
+  #clearReconnect(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+  }
+
+  #scheduleReconnect(delayOverrideMs?: number): void {
+    if (this.stopped) return
+    this.#clearReconnect()
+    const idx = Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)
+    const delay = delayOverrideMs ?? RECONNECT_DELAYS_MS[idx] ?? 5_000
+    this.reconnectAttempt += 1
+    this.log(`[adapter:qqOfficial] gateway reconnecting in ${delay}ms (attempt ${this.reconnectAttempt})`)
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      void this.#connectGateway()
+    }, delay)
+  }
+
+  async #connectGateway(): Promise<void> {
+    if (this.stopped || this.connecting) return
+    this.connecting = true
+    this.#clearReconnect()
+    this.#clearHeartbeat()
+
+    try {
+      const accessToken = await this.#getAccessToken(this.shouldRefreshToken)
+      this.shouldRefreshToken = false
+      if (this.stopped) return
+
+      const wsUrl = await this.#getGatewayUrl(accessToken)
+      if (this.stopped) return
+
+      this.log(`[adapter:qqOfficial] connecting gateway ${wsUrl}`)
+      const ws = new WebSocket(wsUrl)
+      this.ws = ws
+
+      ws.on('open', () => {
+        if (ws !== this.ws) return
+        this.connecting = false
+      })
+
+      ws.on('message', (raw) => {
+        if (ws !== this.ws) return
+        let pkt: QqGatewayPacket
+        try {
+          pkt = JSON.parse(decodeWsData(raw)) as QqGatewayPacket
+        } catch {
+          return
+        }
+        this.#handleGatewayPacket(ws, pkt, accessToken)
+      })
+
+      ws.on('close', (code, reasonBuf) => {
+        if (ws !== this.ws) return
+        this.ws = null
+        this.connecting = false
+        this.#clearHeartbeat()
+        const reason = reasonBuf.toString('utf8')
+        this.log(`[adapter:qqOfficial] gateway closed: ${code}${reason ? ` ${reason}` : ''}`)
+        if (FATAL_SESSION_CLOSE_CODES.has(code)) {
+          this.sessionId = null
+          this.seq = null
+          if (code === 4004) {
+            this.token = ''
+            this.expiry = 0
+            this.shouldRefreshToken = true
+          }
+        }
+        if (code === 4914 || code === 4915) {
+          this.log(`[adapter:qqOfficial] gateway intents rejected (code=${code}); verify bot permissions/intents`)
+        }
+        if (!this.stopped) {
+          this.#scheduleReconnect()
+        }
+      })
+
+      ws.on('error', (err) => {
+        if (ws !== this.ws) return
+        this.log(`[adapter:qqOfficial] gateway ws error: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    } catch (err) {
+      this.connecting = false
+      this.log(`[adapter:qqOfficial] gateway connect failed: ${err instanceof Error ? err.message : String(err)}`)
+      if (!this.stopped) {
+        this.#scheduleReconnect()
+      }
+    }
+  }
+
+  #handleGatewayPacket(ws: WebSocket, pkt: QqGatewayPacket, accessToken: string): void {
+    if (typeof pkt.s === 'number') {
+      this.seq = pkt.s
+    }
+
+    if (pkt.op === GatewayOp.HELLO) {
+      const helloData = pkt.d as { heartbeat_interval?: number } | undefined
+      const rawInterval = Number(helloData?.heartbeat_interval)
+      const interval =
+        Number.isFinite(rawInterval) && rawInterval >= MIN_HEARTBEAT_MS && rawInterval <= MAX_HEARTBEAT_MS
+          ? Math.trunc(rawInterval)
+          : DEFAULT_HEARTBEAT_MS
+
+      this.#clearHeartbeat()
+      this.heartbeatTimer = setInterval(() => {
+        if (ws !== this.ws || ws.readyState !== WebSocket.OPEN) return
+        if (this.awaitingHeartbeatAck) {
+          this.log('[adapter:qqOfficial] gateway heartbeat ACK timeout, terminating zombie socket')
+          ws.terminate()
+          return
+        }
+        this.awaitingHeartbeatAck = true
+        ws.send(JSON.stringify({ op: GatewayOp.HEARTBEAT, d: this.seq }))
+      }, interval)
+
+      if (this.sessionId && this.seq !== null) {
+        ws.send(
+          JSON.stringify({
+            op: GatewayOp.RESUME,
+            d: {
+              token: `QQBot ${accessToken}`,
+              session_id: this.sessionId,
+              seq: this.seq,
+            },
+          }),
+        )
+      } else {
+        const intents = Number.isInteger(this.config.intents) ? this.config.intents : DEFAULT_INTENTS
+        ws.send(
+          JSON.stringify({
+            op: GatewayOp.IDENTIFY,
+            d: {
+              token: `QQBot ${accessToken}`,
+              intents,
+              shard: [0, 1],
+            },
+          }),
+        )
+      }
+      return
+    }
+
+    if (pkt.op === GatewayOp.HEARTBEAT_ACK) {
+      this.awaitingHeartbeatAck = false
+      return
+    }
+
+    if (pkt.op === GatewayOp.RECONNECT) {
+      this.log('[adapter:qqOfficial] gateway requested reconnect')
+      ws.close(1000, 'reconnect')
+      return
+    }
+
+    if (pkt.op === GatewayOp.INVALID_SESSION) {
+      if (!pkt.d) {
+        this.sessionId = null
+        this.seq = null
+        this.token = ''
+        this.expiry = 0
+        this.shouldRefreshToken = true
+      }
+      this.log(`[adapter:qqOfficial] invalid gateway session (resumable=${Boolean(pkt.d)})`)
+      ws.close(1000, 'invalid_session')
+      return
+    }
+
+    if (pkt.op === GatewayOp.DISPATCH) {
+      if (pkt.t === 'READY') {
+        const ready = pkt.d as { session_id?: string; user?: { username?: string } } | undefined
+        if (ready?.session_id) this.sessionId = ready.session_id
+        this.reconnectAttempt = 0
+        this.log(
+          `[adapter:qqOfficial] gateway ready as ${ready?.user?.username || this.config.appId} (session=${this.sessionId || 'none'})`,
+        )
+      } else if (pkt.t === 'RESUMED') {
+        this.reconnectAttempt = 0
+        this.log(`[adapter:qqOfficial] gateway resumed (session=${this.sessionId || 'none'})`)
+      } else if (pkt.t === 'C2C_MESSAGE_CREATE' && pkt.d) {
+        this.handleC2CEvent(pkt.d as QqC2CEvent).catch((err: unknown) => {
+          this.log(`[adapter:qqOfficial] c2c error: ${err instanceof Error ? err.message : String(err)}`)
+        })
+      }
+    }
   }
 
   override async start(): Promise<void> {
@@ -67,6 +530,7 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
       throw new Error('qqOfficial.appId, secret, and openid are required')
     }
     await super.start()
+    this.stopped = false
 
     const host = this.config.callbackHost || '127.0.0.1'
     const port = Number(this.config.callbackPort ?? 0)
@@ -104,19 +568,36 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
       this.boundPort = typeof addr === 'object' && addr ? addr.port : port
       this.log(`[adapter:qqOfficial] callback listening on http://${host}:${this.boundPort}`)
     }
+
+    if (this.config.wsEnabled !== false) {
+      void this.#connectGateway()
+    }
   }
 
   async handleC2CEvent(evt: QqC2CEvent): Promise<void> {
-    const sender = evt.author?.user_openid || ''
+    const sender = evt.author?.user_openid || evt.author?.id || ''
     if (this.config.openid && sender !== this.config.openid) return
+    if (evt.id && sender) {
+      this.#recordInboundSlot(sender, evt.id)
+    }
     const text = String(evt.content || '').trim()
     if (!text) return
     try {
-      const reply = await this.handleExternalText({ text, contextId: sender || 'default' })
+      const reply = await this.handleExternalText({
+        text,
+        replyToExternalId: evt.message_reference?.message_id ?? null,
+        contextId: sender || 'default',
+      })
       if (typeof reply === 'string') {
         await this.sendC2C(sender, reply, evt.id)
       } else if (reply?.sent) {
         await this.sendC2C(sender, `✅ 已回复 ${reply.result.nickname}`, evt.id)
+      } else {
+        await this.sendC2C(
+          sender,
+          'ℹ️ 当前未锁定聊天对象，请发送 /chat <好友> 锁定，或使用 /to <好友> <内容> 发送（/help 查看指令）。',
+          evt.id,
+        )
       }
     } catch (err) {
       await this.sendC2C(sender, `❌ 发送失败：${err instanceof Error ? err.message : String(err)}`, evt.id)
@@ -128,6 +609,34 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
     if (sent?.id) {
       this.store.saveMessageLink(this.name, String(sent.id), event.senderUid, event.conversationId)
     }
+    await this.#maybeSendShareMedia(event)
+  }
+
+  async #maybeSendShareMedia(event: InboundEvent): Promise<void> {
+    if (!this.config.shareMediaAutoSend) return
+    const itemId = event.shareCard?.itemId
+    if (!itemId || !this.gateway.downloadShareMedia) return
+    try {
+      const media = await this.gateway.downloadShareMedia(itemId)
+      if (!media || media.files.length === 0) return
+      for (const file of media.files) {
+        const kind: QqMediaKind = file.kind === 'video' ? 'video' : file.kind === 'image' ? 'image' : 'file'
+        try {
+          const sent = await this.sendMediaC2C(this.config.openid, file.path, kind)
+          if (sent.id) {
+            this.store.saveMessageLink(this.name, String(sent.id), event.senderUid, event.conversationId)
+          }
+        } catch (err) {
+          this.log(
+            `[adapter:qqOfficial] share media send failed (${kind}): ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+      }
+    } catch (err) {
+      this.log(
+        `[adapter:qqOfficial] share media resolve failed (${itemId}): ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
   }
 
   override async onAlert(alert: SystemAlert): Promise<void> {
@@ -135,6 +644,15 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
   }
 
   override async stop(): Promise<void> {
+    this.stopped = true
+    this.#clearReconnect()
+    this.#clearHeartbeat()
+    if (this.ws) {
+      const ws = this.ws
+      this.ws = null
+      ws.close(1000, 'shutdown')
+    }
+    this.connecting = false
     await super.stop()
     if (this.server) {
       const srv = this.server

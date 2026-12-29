@@ -1,5 +1,8 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import WebSocket from 'ws'
+import WebSocket, { WebSocketServer } from 'ws'
 import { DiscordAdapter } from '../src/adapters/discord.js'
 import { FeishuAdapter } from '../src/adapters/feishu.js'
 import { OneBot11Adapter } from '../src/adapters/onebot11.js'
@@ -302,5 +305,210 @@ describe('Bidirectional Adapters', () => {
     expect(sent[2]?.text).toBe('reply from qq')
 
     store.close()
+  })
+
+  it('QqOfficialAdapter connects to WS Gateway, dispatches C2C_MESSAGE_CREATE, increments msg_seq, and reuses passive reply slot', async () => {
+    const { store, bus, gateway, sent, baseCfg } = makeEnv()
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    await new Promise<void>((resolve) => wss.once('listening', resolve))
+    const addr = wss.address()
+    const wsPort = typeof addr === 'object' && addr ? addr.port : 0
+
+    const c2cPayloads: Array<Record<string, unknown>> = []
+    let failPassiveOnce = false
+    const qqFetch: FetchLike = async (url, init) => {
+      const u = String(url)
+      if (u.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'qtok-ws', expires_in: 600 }))
+      }
+      if (u.endsWith('/gateway')) {
+        return new Response(JSON.stringify({ url: `ws://127.0.0.1:${wsPort}` }))
+      }
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+      c2cPayloads.push(body)
+      if (failPassiveOnce && body.msg_id) {
+        failPassiveOnce = false
+        return new Response(JSON.stringify({ code: 40054005, message: 'passive expired' }), { status: 400 })
+      }
+      return new Response(JSON.stringify({ id: `qmsg-${c2cPayloads.length}` }))
+    }
+
+    let identifyToken = ''
+    let identifyIntents = 0
+    const receivedC2C = new Promise<void>((resolve) => {
+      wss.on('connection', (sock) => {
+        sock.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 45_000 } }))
+        sock.on('message', (raw) => {
+          const pkt = JSON.parse(raw.toString('utf8')) as { op?: number; d?: { token?: string; intents?: number } }
+          if (pkt.op === 2) {
+            identifyToken = pkt.d?.token || ''
+            identifyIntents = pkt.d?.intents || 0
+            sock.send(
+              JSON.stringify({ op: 0, s: 1, t: 'READY', d: { session_id: 'sess-1', user: { username: 'DouyinBot' } } }),
+            )
+            // Unauthorized openid should be ignored
+            sock.send(
+              JSON.stringify({
+                op: 0,
+                s: 2,
+                t: 'C2C_MESSAGE_CREATE',
+                d: { id: 'q-unauth', author: { user_openid: 'other_user' }, content: '/to Alice hijack' },
+              }),
+            )
+            // Authorized openid should dispatch and reply passively
+            sock.send(
+              JSON.stringify({
+                op: 0,
+                s: 3,
+                t: 'C2C_MESSAGE_CREATE',
+                d: { id: 'q-ws-1', author: { user_openid: 'openid_1' }, content: '/to Alice hello via ws' },
+              }),
+            )
+            resolve()
+          }
+        })
+      })
+    })
+
+    const adapter = new QqOfficialAdapter({
+      config: {
+        ...baseCfg.adapters.qqOfficial,
+        enabled: true,
+        appId: '1906844936',
+        secret: 'fake-secret',
+        openid: 'openid_1',
+        wsEnabled: true,
+        callbackPort: 0,
+      },
+      rootConfig: baseCfg,
+      bus,
+      store,
+      gateway,
+      fetchImpl: qqFetch,
+      log: () => {},
+    })
+
+    try {
+      await adapter.start()
+      await receivedC2C
+      // Wait briefly for async C2C handler + reply to settle
+      for (let i = 0; i < 30 && c2cPayloads.length < 1; i++) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+
+      expect(identifyToken).toBe('QQBot qtok-ws')
+      expect(identifyIntents).toBe(1 << 25)
+      expect(sent).toHaveLength(1)
+      expect(sent[0]?.text).toBe('hello via ws')
+      expect(c2cPayloads[0]?.msg_id).toBe('q-ws-1')
+      expect(c2cPayloads[0]?.msg_seq).toBe(1)
+
+      // Next Douyin inbound should reuse the fresh passive reply slot with msg_seq=2
+      await adapter.onInbound({
+        ownerUid: '100',
+        senderUid: '200',
+        senderName: 'Alice',
+        conversationId: '0:1:100:200',
+        msgId: 'dy-1',
+        text: 'hi back from douyin',
+      })
+      expect(c2cPayloads[1]?.msg_id).toBe('q-ws-1')
+      expect(c2cPayloads[1]?.msg_seq).toBe(2)
+
+      // If passive reply fails/expires, it should fall back cleanly to proactive push (no msg_id)
+      failPassiveOnce = true
+      await adapter.onInbound({
+        ownerUid: '100',
+        senderUid: '200',
+        senderName: 'Alice',
+        conversationId: '0:1:100:200',
+        msgId: 'dy-2',
+        text: 'second message',
+      })
+      expect(c2cPayloads[2]?.msg_id).toBe('q-ws-1')
+      expect(c2cPayloads[3]?.msg_id).toBeUndefined()
+    } finally {
+      await adapter.stop()
+      await new Promise<void>((resolve) => wss.close(() => resolve()))
+      store.close()
+    }
+  })
+
+  it('QqOfficialAdapter uploads share-card video media and forwards it to QQ C2C', async () => {
+    const { store, bus, gateway, baseCfg } = makeEnv()
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-media-test-'))
+    const mediaPath = path.join(tempDir, 'video.mp4')
+    const videoBytes = Buffer.from('fake-douyin-video-bytes')
+    fs.writeFileSync(mediaPath, videoBytes)
+
+    const uploads: Array<Record<string, unknown>> = []
+    const messages: Array<Record<string, unknown>> = []
+    const qqFetch: FetchLike = async (url, init) => {
+      const u = String(url)
+      if (u.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'qtok-media', expires_in: 600 }))
+      }
+      if (u.endsWith('/files')) {
+        uploads.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>)
+        return new Response(JSON.stringify({ file_uuid: 'fu-1', file_info: 'file-info-1', ttl: 3600 }))
+      }
+      messages.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ id: `q-media-msg-${messages.length}` }))
+    }
+    gateway.downloadShareMedia = async (itemId) => ({
+      itemId,
+      kind: 'video',
+      title: '自动下载测试视频',
+      files: [{ kind: 'video', path: mediaPath, size: videoBytes.length, mime: 'video/mp4' }],
+    })
+    const adapter = new QqOfficialAdapter({
+      config: {
+        ...baseCfg.adapters.qqOfficial,
+        enabled: true,
+        appId: '1906844936',
+        secret: 'fake-secret',
+        openid: 'openid_1',
+        wsEnabled: false,
+        callbackPort: 0,
+        shareMediaAutoSend: true,
+      },
+      rootConfig: baseCfg,
+      bus,
+      store,
+      gateway,
+      fetchImpl: qqFetch,
+      log: () => {},
+    })
+
+    try {
+      await adapter.onInbound({
+        ownerUid: '100',
+        senderUid: '200',
+        senderName: 'Alice',
+        conversationId: '0:1:100:200',
+        msgId: 'dy-share-1',
+        text: '视频标题\nhttps://www.douyin.com/video/1234567890123456789',
+        videoUrl: 'https://www.douyin.com/video/1234567890123456789',
+        shareCard: {
+          itemId: '1234567890123456789',
+          title: '视频标题',
+          link: 'https://www.douyin.com/video/1234567890123456789',
+          messageType: 8,
+        },
+      })
+      expect(messages).toHaveLength(2)
+      expect(messages[0]?.msg_type).toBe(0)
+      expect(String(messages[0]?.content)).toContain('https://www.douyin.com/video/1234567890123456789')
+      expect(uploads).toHaveLength(1)
+      expect(uploads[0]?.file_type).toBe(2)
+      expect(uploads[0]?.srv_send_msg).toBe(false)
+      expect(uploads[0]?.file_data).toBe(videoBytes.toString('base64'))
+      expect(uploads[0]?.url).toBeUndefined()
+      expect(messages[1]?.msg_type).toBe(7)
+      expect(messages[1]?.media).toEqual({ file_info: 'file-info-1' })
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true })
+      store.close()
+    }
   })
 })

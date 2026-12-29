@@ -1,7 +1,9 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import { DouyinHttp, displayText, ImClient } from '@alemonjs/douyin/sdk'
 import type { BridgeConfig } from '../config.js'
 import type {
+  DownloadedShareMedia,
   GatewayHealth,
   GatewayLike,
   HistoryMessage,
@@ -12,6 +14,7 @@ import type {
   PeerInfo,
 } from '../types.js'
 import type { MessageBus } from './bus.js'
+import { parseShareCardMetadata, resolveShareMedia } from './share-media.js'
 import type { BridgeStore } from './store.js'
 import { type CdpInspectResult, inspectCdpSession, sendViaWebCdp } from './web-driver.js'
 
@@ -46,6 +49,7 @@ export class DouyinGateway implements GatewayLike {
   http: DouyinHttp | null = null
   ownerUid = ''
   readonly peers = new Map<string, PeerInfo>()
+  private nameRetry?: NodeJS.Timeout
   started = false
 
   constructor({
@@ -119,9 +123,15 @@ export class DouyinGateway implements GatewayLike {
         text = contentStr
       }
     }
-    const itemId = contentStr.match(/"item_id"\s*:\s*"?(\d+)"?/)?.[1]
-    if (itemId) {
-      videoUrl = `https://www.douyin.com/video/${itemId}`
+    const shareCard = parseShareCardMetadata(contentStr, msgType, text)
+    if (shareCard) {
+      if (!text || text === '[分享作品]') text = shareCard.title
+      videoUrl = shareCard.link
+    } else {
+      const itemId = contentStr.match(/"(?:itemId|item_id)"\s*:\s*"?(\d{10,25})"?/)?.[1]
+      if (itemId) {
+        videoUrl = `https://www.douyin.com/video/${itemId}`
+      }
     }
     const finalText =
       [text, videoUrl].filter(Boolean).join('\n').trim() || `[消息类型 ${raw.msgType ?? raw.messageType ?? 'unknown'}]`
@@ -136,6 +146,7 @@ export class DouyinGateway implements GatewayLike {
       conversationType: raw.conversationType ?? 1,
       text: finalText,
       videoUrl: videoUrl || null,
+      shareCard,
       rawContent: contentStr,
       timestamp: raw.createTime ? (raw.createTime < 1e11 ? raw.createTime * 1000 : raw.createTime) : Date.now(),
     }
@@ -176,18 +187,65 @@ export class DouyinGateway implements GatewayLike {
 
     this.bus.setOutboundHandler((req) => this.#handleOutbound(req))
     this.started = true
+    this.#scheduleNameRetry(0)
     this.log(`[gateway] connected owner=${this.ownerUid} friends=${this.peers.size}`)
+  }
+
+  // Chromium can expose the login cookies minutes before its IM list renders.
+  #scheduleNameRetry(attempt: number): void {
+    const delay = [10000, 30000, 60000, 120000, 240000][attempt]
+    const dy = this.config.douyin
+    if (
+      !this.started ||
+      !delay ||
+      dy.authMode === 'cookie-file' ||
+      !this.listFriends().some((p) => p.nickname === p.uid)
+    )
+      return
+    this.nameRetry = setTimeout(async () => {
+      try {
+        const session = await this.inspectFn({ cdpUrl: dy.cdpUrl, pageUrlPrefix: dy.pageUrlPrefix })
+        if (!this.started || !session.loggedIn) return
+        for (const peer of this.peers.values()) {
+          const name = session.conversationNames?.[peer.conversationId]?.trim()
+          if (peer.nickname !== peer.uid || !name || name === peer.uid) continue
+          this.store.upsertPeer({ ...peer, nickname: name })
+          peer.nickname = name
+        }
+      } catch {
+        this.log('[gateway] nickname sync unavailable')
+      } finally {
+        this.#scheduleNameRetry(attempt + 1)
+      }
+    }, delay).unref()
   }
 
   async refreshFriends(): Promise<PeerInfo[]> {
     if (!this.client) return []
     const list = await this.client.getFriendList()
+    const dy = this.config.douyin
+    let names: Record<string, string> = {}
+    if (dy.authMode !== 'cookie-file' && list.some((f) => !f.nickname?.trim() || f.nickname === String(f.uid))) {
+      const session = await this.inspectFn({ cdpUrl: dy.cdpUrl, pageUrlPrefix: dy.pageUrlPrefix }).catch(() => null)
+      if (session?.loggedIn) names = session.conversationNames ?? {}
+    }
+    const cached = new Map(this.store.listPeers().map((p) => [p.uid, p]))
     this.peers.clear()
     for (const f of list) {
+      const uid = String(f.uid)
+      const conversationId = String(f.conversationId || '')
+      const previous = cached.get(uid)
+      const nickname = [
+        f.nickname,
+        names[conversationId],
+        previous?.conversationId === conversationId ? previous.nickname : undefined,
+      ]
+        .map((name) => name?.trim())
+        .find((name) => name && name !== uid)
       const peer: PeerInfo = {
-        uid: String(f.uid),
-        nickname: String(f.nickname || f.uid),
-        conversationId: String(f.conversationId || ''),
+        uid,
+        nickname: nickname || uid,
+        conversationId,
         conversationShortId: String(f.conversationShortId || ''),
         address:
           f.conversationId && f.conversationShortId
@@ -202,6 +260,18 @@ export class DouyinGateway implements GatewayLike {
       this.store.upsertPeer(peer)
     }
     return this.listFriends()
+  }
+
+  async downloadShareMedia(itemId: string): Promise<DownloadedShareMedia | null> {
+    if (!/^\d{10,25}$/.test(itemId)) return null
+    const dy = this.config.douyin
+    return resolveShareMedia({
+      cdpUrl: dy.cdpUrl,
+      pageUrlPrefix: dy.pageUrlPrefix,
+      itemId,
+      outputDir: path.join(this.config.dataDir || './data', 'share-media'),
+      log: this.log,
+    })
   }
 
   listFriends(): PeerInfo[] {
@@ -323,6 +393,7 @@ export class DouyinGateway implements GatewayLike {
 
   async stop(): Promise<void> {
     this.started = false
+    clearTimeout(this.nameRetry)
     if (this.client) {
       try {
         this.client.stop()

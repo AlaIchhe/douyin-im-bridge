@@ -36,7 +36,7 @@ Enable one or more adapters simultaneously by setting `"enabled": true`:
   - `mode: "onebot-server"`: Expose Douyin IM directly as a standard OneBot v11 WS server (`serverHost`, `serverPort`, `accessToken`) for Koishi, NoneBot2, AstrBot, or OpenClaw.
 - **`discord`**: Bot token + `channelId`. Enable `useThreads: true` for 1-friend ↔ 1-thread mapping.
 - **`feishu`**: App ID/Secret + `receiveId` + local HTTP callback server (`im.message.receive_v1`).
-- **`qqOfficial`**: Official QQ Bot AppID/Secret + `openid` + optional C2C callback server.
+- **`qqOfficial`**: Official QQ Bot AppID/Secret + `openid` with WebSocket Gateway inbound (`wsEnabled: true`, default `GROUP_AND_C2C` intent `1 << 25`) and optional HTTP C2C callback server (`callbackPort`). Set `shareMediaAutoSend: true` to resolve Douyin share cards (videos and 图文) through the logged-in Chromium CDP session and forward the downloaded media to the QQ C2C chat; files at or above 5MB use the official QQ Bot SDK chunked upload, and files over QQ's per-type size limits are skipped after sending the title/link.
 
 ## `plugins`
 

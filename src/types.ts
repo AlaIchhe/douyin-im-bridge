@@ -12,6 +12,29 @@ export interface PeerInfo {
   address?: ConversationAddress | null
 }
 
+export interface ShareCardInfo {
+  itemId: string
+  title: string
+  link: string
+  messageType?: number
+}
+
+export interface DownloadedShareMediaFile {
+  kind: 'video' | 'image' | 'file'
+  path: string
+  size: number
+  mime?: string
+  width?: number
+  height?: number
+}
+
+export interface DownloadedShareMedia {
+  itemId: string
+  kind: 'video' | 'images'
+  title?: string
+  files: DownloadedShareMediaFile[]
+}
+
 export interface InboundEvent {
   msgId: string
   ownerUid: string
@@ -21,6 +44,7 @@ export interface InboundEvent {
   conversationType?: number
   text: string
   videoUrl?: string | null
+  shareCard?: ShareCardInfo | null
   rawContent?: string
   timestamp?: number
 }
@@ -117,6 +141,7 @@ export interface GatewayLike {
   refreshFriends?(): Promise<PeerInfo[]>
   resolveTarget?(target: { uid?: string; conversationId?: string; query?: string }): PeerInfo | null
   formatPeerLabel?(uid: string): string
+  downloadShareMedia?(itemId: string): Promise<DownloadedShareMedia | null>
   getChatHistory(
     target: string | { uid?: string; conversationId?: string; query?: string },
     count?: number,

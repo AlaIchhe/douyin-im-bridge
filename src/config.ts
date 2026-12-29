@@ -141,16 +141,27 @@ export const BridgeConfigSchema = z.object({
           appId: z.string().default(''),
           secret: z.string().default(''),
           openid: z.string().default(''),
+          shareMediaAutoSend: z.boolean().default(false),
+          wsEnabled: z.boolean().default(true),
+          gatewayUrl: z.string().optional(),
+          intents: z
+            .number()
+            .int()
+            .min(0)
+            .default(1 << 25),
           callbackHost: z.string().default('127.0.0.1'),
-          callbackPort: z.number().int().min(0).max(65535).default(18083),
+          callbackPort: z.number().int().min(0).max(65535).default(0),
         })
         .default(() => ({
           enabled: false,
           appId: '',
           secret: '',
           openid: '',
+          shareMediaAutoSend: false,
+          wsEnabled: true,
+          intents: 1 << 25,
           callbackHost: '127.0.0.1',
-          callbackPort: 18083,
+          callbackPort: 0,
         })),
     })
     .default(() => ({
@@ -205,8 +216,11 @@ export const BridgeConfigSchema = z.object({
         appId: '',
         secret: '',
         openid: '',
+        shareMediaAutoSend: false,
+        wsEnabled: true,
+        intents: 1 << 25,
         callbackHost: '127.0.0.1',
-        callbackPort: 18083,
+        callbackPort: 0,
       },
     })),
   plugins: z

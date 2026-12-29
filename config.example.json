@@ -64,8 +64,10 @@
       "appId": "",
       "secret": "",
       "openid": "",
+      "shareMediaAutoSend": false,
+      "wsEnabled": true,
       "callbackHost": "127.0.0.1",
-      "callbackPort": 18083
+      "callbackPort": 0
     }
   },
   "plugins": {

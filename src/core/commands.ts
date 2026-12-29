@@ -74,8 +74,16 @@ function formatHistoryMessage(m: HistoryMessage, ownerUid: string, peerLabel: st
   const who = String(m.senderUid) === String(ownerUid) ? '我' : peerLabel
   let text = String(m.content || '')
   try {
-    const obj = JSON.parse(text) as { text?: string; item_id?: string | number }
-    text = obj.text || (obj.item_id ? `[视频] https://www.douyin.com/video/${obj.item_id}` : text)
+    const obj = JSON.parse(text) as {
+      text?: string
+      content_title?: string
+      title?: string
+      itemId?: string | number
+      item_id?: string | number
+    }
+    const shareId = obj.itemId ?? obj.item_id
+    text =
+      obj.content_title || obj.title || obj.text || (shareId ? `[作品] https://www.douyin.com/video/${shareId}` : text)
   } catch {}
   return `[${timeStr}] ${who}: ${text.slice(0, 120)}`
 }

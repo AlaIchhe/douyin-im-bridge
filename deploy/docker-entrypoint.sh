@@ -2,6 +2,7 @@
 set -euo pipefail
 
 mkdir -p /data/chrome-profile
+rm -f /data/chrome-profile/SingletonLock /data/chrome-profile/SingletonCookie /data/chrome-profile/SingletonSocket
 if [ ! -f /data/config.json ]; then
   cp /app/config.example.json /data/config.json
   echo "[entrypoint] initialized /data/config.json from config.example.json"

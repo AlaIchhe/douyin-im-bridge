@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-29
+
+### Added
+- QQ Official Bot now receives private messages over the WebSocket Gateway, reconnects automatically, and reuses available passive replies.
+- Enable `adapters.qqOfficial.shareMediaAutoSend` to forward Douyin video and photo cards to QQ. Files of 5 MiB or more use the official QQ SDK's chunked uploader. This option defaults to `false`.
+
+### Changed
+- QQ WebSocket reception defaults to enabled and the HTTP callback port now defaults to `0` (disabled). For callback-only deployments, set `wsEnabled: false` and specify `callbackPort` explicitly.
+
+### Fixed
+- Match private chat titles by conversation ID when the SDK returns a UID instead of a nickname. Preserve cached names and retry while Chromium loads.
+- Recognize both `itemId` and `item_id` in share cards and preserve full-length numeric IDs in forwarded links.
+- Handle stale Chromium profile locks after container restarts.
+
 ## [1.0.2] - 2026-12-29
 
 ### Security

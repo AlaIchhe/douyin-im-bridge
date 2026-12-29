@@ -9,6 +9,7 @@ export const WEB_SELECTORS = {
   imEntry: '[data-e2e=im-entry]',
   imDialog: '[data-e2e=im-dialog]',
   conversationItem: '[data-e2e=conversation-item]',
+  conversationTitle: '.conversationConversationItemtitle',
   msgInput: '[data-e2e=msg-input]',
   editableBox: '[contenteditable=true]:visible',
   backBtn: '[class*=StackTitleBarbackBtn]:visible',
@@ -21,6 +22,7 @@ export interface CdpInspectResult {
   loginVisible?: boolean
   ownerUid?: string
   webConversationIds?: string[]
+  conversationNames?: Record<string, string>
   cookiesCount?: number
   cookieHeader?: string
   url?: string
@@ -91,8 +93,13 @@ export async function inspectCdpSession({
     if (!ctx) {
       return { reachable: true, loggedIn: false, error: 'no browser context' }
     }
-    const pages = findDouyinPages(browser, pageUrlPrefix)
-    const page = pages[0]
+    // CDP can be ready while the first tab is still navigating from about:blank.
+    let page = findDouyinPages(browser, pageUrlPrefix)[0]
+    const deadline = Date.now() + 15000
+    while (!page && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      page = findDouyinPages(browser, pageUrlPrefix)[0]
+    }
     if (!page) {
       return { reachable: true, loggedIn: false, error: 'no douyin tab open' }
     }
@@ -116,9 +123,18 @@ export async function inspectCdpSession({
       }
     }
 
-    const domInfo = await page.evaluate(() => {
-      const items = [...document.querySelectorAll('[data-e2e=conversation-item]')]
+    if (hasSession && !loginVisible) {
+      await page
+        .locator(WEB_SELECTORS.conversationItem)
+        .locator(WEB_SELECTORS.conversationTitle)
+        .first()
+        .waitFor({ state: 'attached', timeout: 2500 })
+        .catch(() => {})
+    }
+    const domInfo = await page.evaluate((selectors) => {
+      const items = [...document.querySelectorAll(selectors.conversationItem)]
       const convIds: string[] = []
+      const conversationNames: Record<string, string> = {}
       for (const el of items) {
         const rec = el as unknown as Record<string, unknown>
         const k = Object.keys(rec).find((x) => x.startsWith('__reactFiber'))
@@ -130,6 +146,8 @@ export async function inspectCdpSession({
           const id = f.memoizedProps?.conversation?.id || f.memoizedProps?.curConversation?.id
           if (id && /^\d+:\d+:\d+:\d+$/.test(id)) {
             convIds.push(id)
+            const name = el.querySelector(selectors.conversationTitle)?.textContent?.trim()
+            if (name) conversationNames[id] = name
             break
           }
         }
@@ -152,8 +170,8 @@ export async function inspectCdpSession({
           }
         }
       }
-      return { ownerUid, webConversationIds: convIds, title: document.title }
-    })
+      return { ownerUid, webConversationIds: convIds, conversationNames, title: document.title }
+    }, WEB_SELECTORS)
 
     return {
       reachable: true,
@@ -162,6 +180,7 @@ export async function inspectCdpSession({
       loginVisible,
       ownerUid: domInfo.ownerUid,
       webConversationIds: domInfo.webConversationIds,
+      conversationNames: domInfo.conversationNames,
       cookiesCount: cookies.length,
       cookieHeader,
       url: page.url(),
