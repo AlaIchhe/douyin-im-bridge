@@ -13,6 +13,8 @@
 </p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/douyin-im-bridge"><img alt="npm 版本" src="https://img.shields.io/npm/v/douyin-im-bridge?color=427ded"></a>
+  <a href="https://www.npmjs.com/package/douyin-im-bridge"><img alt="npm 月下载量" src="https://img.shields.io/npm/dm/douyin-im-bridge?color=2f9e44"></a>
   <a href="https://github.com/AlaIchhe/douyin-im-bridge/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/AlaIchhe/douyin-im-bridge/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://www.typescriptlang.org/"><img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-strict-3178c6"></a>
   <a href="https://biomejs.dev/"><img alt="Biome" src="https://img.shields.io/badge/Biome-checked-60a5fa"></a>

@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-29
+
+### Fixed
+- Normalized `package.json` `bin` entry to `dist/cli.js` and ensured executable permissions during `npm run build`.
+
+### Changed
+- Upgraded GitHub Actions workflows to `actions/checkout@v7`, `actions/setup-node@v7`, `github/codeql-action@v4`, `docker/login-action@v4`, and `docker/build-push-action@v7`.
+- Added live npm version & downloads badges to `README.md` and `README.zh-CN.md`.
+- Verified end-to-end npm Trusted Publishing (GitHub OIDC + `--provenance`) and GHCR container release pipeline.
+
 ## [1.0.0] - 2026-12-29
 
 ### Added

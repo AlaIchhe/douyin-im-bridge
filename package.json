@@ -1,6 +1,6 @@
 {
   "name": "douyin-im-bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Decoupled bidirectional Douyin IM Gateway (Hybrid Protocol Inbound + Chrome CDP Outbound) with multi-platform adapters (Telegram, Discord, OneBot v11, Feishu, QQ, Webhook/WS) and extensible plugins.",
   "author": "AlaIchhe",
   "license": "MIT",
@@ -16,7 +16,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "douyin-im-bridge": "./dist/cli.js"
+    "douyin-im-bridge": "dist/cli.js"
   },
   "repository": {
     "type": "git",
@@ -48,7 +48,7 @@
     "lint:fix": "biome check --write src tests vitest.config.ts",
     "format": "biome format --write src tests vitest.config.ts",
     "typecheck": "tsc --noEmit",
-    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "build": "npm run clean && tsc -p tsconfig.build.json && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
     "test": "vitest run",
     "test:watch": "vitest",
     "check": "npm run lint && npm run typecheck && npm run build && npm run test",
