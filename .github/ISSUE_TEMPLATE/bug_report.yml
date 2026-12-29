@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a bug in douyin-im-bridge (CDP driver, SDK receive, adapter, or plugin)
+labels: ['bug']
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & Environment
+      placeholder: 'douyin-im-bridge v1.0.0, Node v24.x, Docker / Ubuntu 24.04'
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `npm run doctor` (redact any UIDs if needed)
+      render: text
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true

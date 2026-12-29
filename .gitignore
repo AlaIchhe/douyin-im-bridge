@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+data/
+config.json
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log
+*.png
+.env
+.env.*
+chrome-profile/
+douyin-ts.json
+.DS_Store

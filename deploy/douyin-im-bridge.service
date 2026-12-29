@@ -1,0 +1,24 @@
+[Unit]
+Description=Douyin IM Bridge - Bidirectional Decoupled Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/douyin-im-bridge
+Environment=DOUYIN_BRIDGE_CONFIG=/etc/douyin-im-bridge/config.json
+Environment=DOUYIN_DATA_DIR=/var/lib/douyin-im-bridge
+StateDirectory=douyin-im-bridge
+StateDirectoryMode=0700
+DynamicUser=yes
+ExecStart=/usr/bin/node /opt/douyin-im-bridge/dist/cli.js start
+Restart=on-failure
+RestartSec=15
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

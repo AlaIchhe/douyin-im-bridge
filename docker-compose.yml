@@ -1,0 +1,18 @@
+services:
+  douyin-im-bridge:
+    build: .
+    container_name: douyin-im-bridge
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      - TZ=Asia/Shanghai
+      - NOVNC_ENABLED=true
+      - NOVNC_PASSWORD=change-me-vnc-pass
+      - DOUYIN_BRIDGE_CONFIG=/data/config.json
+    ports:
+      # Localhost-only by default for safety; use SSH tunnel or reverse proxy with auth
+      - "127.0.0.1:6080:6080"   # noVNC web desktop for single-login to Douyin
+      - "127.0.0.1:18080:18080" # Universal Webhook / REST / WS API
+      - "127.0.0.1:18081:18081" # Optional OneBot v11 server
+    volumes:
+      - ./data:/data

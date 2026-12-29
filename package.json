@@ -1,0 +1,90 @@
+{
+  "name": "douyin-im-bridge",
+  "version": "1.0.0",
+  "description": "Decoupled bidirectional Douyin IM Gateway (Hybrid Protocol Inbound + Chrome CDP Outbound) with multi-platform adapters (Telegram, Discord, OneBot v11, Feishu, QQ, Webhook/WS) and extensible plugins.",
+  "author": "AlaIchhe",
+  "license": "MIT",
+  "type": "module",
+  "icon": "./icon.svg",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "douyin-im-bridge": "./dist/cli.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AlaIchhe/douyin-im-bridge.git"
+  },
+  "homepage": "https://github.com/AlaIchhe/douyin-im-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/AlaIchhe/douyin-im-bridge/issues"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "files": [
+    "dist",
+    "config.example.json",
+    "icon.svg",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "THIRD_PARTY_NOTICES.md",
+    "docs",
+    "deploy",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "lint": "biome check src tests vitest.config.ts",
+    "lint:fix": "biome check --write src tests vitest.config.ts",
+    "format": "biome format --write src tests vitest.config.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run lint && npm run typecheck && npm run build && npm run test",
+    "start": "node dist/cli.js start",
+    "doctor": "node dist/cli.js doctor",
+    "friends": "node dist/cli.js friends",
+    "spark:status": "node dist/cli.js spark-status",
+    "prepublishOnly": "node -e \"if (process.env.GITHUB_ACTIONS !== 'true' && process.env.ALLOW_LOCAL_PUBLISH !== '1') { console.error('Refusing local npm publish: push a v* git tag to let .github/workflows/release.yml publish with provenance (or set ALLOW_LOCAL_PUBLISH=1 to override).'); process.exit(1); }\""
+  },
+  "keywords": [
+    "douyin",
+    "im",
+    "bridge",
+    "gateway",
+    "cdp",
+    "playwright",
+    "telegram",
+    "discord",
+    "onebot",
+    "feishu",
+    "qq",
+    "webhook",
+    "bidirectional",
+    "typescript"
+  ],
+  "dependencies": {
+    "@alemonjs/douyin": "^2.1.2",
+    "playwright-core": "^1.66.1",
+    "ws": "^8.18.1",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.9.0",
+    "vitest": "^5.0.4"
+  }
+}

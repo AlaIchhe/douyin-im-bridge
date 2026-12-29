@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-29
+
+### Added
+- **Hybrid Douyin Gateway** (`src/core/gateway.ts`, `src/core/web-driver.ts`): Real-time private message reception & history readback via `@alemonjs/douyin/sdk`, combined with official Douyin Web UI dispatch over Chrome CDP to bypass `10509` send restrictions.
+- **Single-Login CDP SSO**: Extracts session cookies and owner UID directly from a logged-in Chromium instance.
+- **Decoupled MessageBus & SQLite Store** (`src/core/bus.ts`, `src/core/store.ts`): Inbound dedup, self-echo anti-loop, muted peer filtering, strictly serialized FIFO outbound queue, and bidirectional `message_map` / `topic_map` / `aliases` persistence.
+- **6 Bidirectional Adapters**: Universal Webhook/REST/WS, Dual-Mode OneBot v11 (`bridge-client` & `onebot-server`), Telegram (Forum Topics + quote-reply + auto `setMyCommands`), Discord (Threads + Gateway v10), Feishu/Lark, and QQ Official Bot.
+- **17 Cross-Platform Slash Commands** (`src/core/commands.ts`): `/help`, `/status`, `/friends`, `/refresh`, `/to`, `/chat`, `/unfocus`, `/history`, `/alias`, `/aliases`, `/unalias`, `/spark`, `/mute`, `/unmute`, `/muted`, `/dryrun`, `/whoami`.
+- **Plugin System**: `DailySparkPlugin` (daily uniformly random-time scheduler with SQLite persistence, jitter, and history check) and `AuthAlertPlugin`.
+- **Modern TypeScript Toolchain**: Strict TypeScript (`ES2024`/`NodeNext`), Zod 4 runtime config validation, Biome 2.x linting/formatting, Vitest 5 test suite, multi-stage Dockerfile with noVNC, systemd unit, and GitHub Actions CI/CodeQL/Release pipelines.

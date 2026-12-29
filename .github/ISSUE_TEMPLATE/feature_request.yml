@@ -1,0 +1,16 @@
+name: Feature / Adapter Request
+description: Propose a new platform adapter, slash command, or plugin
+labels: ['enhancement']
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the adapter, slash command, or feature you want to add.
+    validations:
+      required: true
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Use Case
+      description: How will this improve bidirectional messaging or usability?

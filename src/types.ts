@@ -1,0 +1,128 @@
+export interface ConversationAddress {
+  conversationId: string
+  conversationShortId: string
+  conversationType: 1 | 2
+}
+
+export interface PeerInfo {
+  uid: string
+  nickname: string
+  conversationId: string
+  conversationShortId: string
+  address?: ConversationAddress | null
+}
+
+export interface InboundEvent {
+  msgId: string
+  ownerUid: string
+  senderUid: string
+  senderName: string
+  conversationId: string
+  conversationType?: number
+  text: string
+  videoUrl?: string | null
+  rawContent?: string
+  timestamp?: number
+}
+
+export interface OutboundRequest {
+  uid?: string
+  conversationId?: string
+  query?: string
+  text: string
+  dryRun?: boolean
+  verifyDelivery?: boolean
+  source?: string
+}
+
+export interface OutboundResult {
+  ok: boolean
+  uid: string
+  nickname: string
+  conversationId: string
+  serverMessageId: string | null
+  dryRun?: boolean
+}
+
+export interface SystemAlert {
+  level: 'info' | 'warn' | 'error'
+  code: string
+  message: string
+  ts: number
+}
+
+export interface CdpHealth {
+  reachable: boolean
+  loggedIn: boolean
+  webConversations?: number
+  error?: string | null
+}
+
+export interface GatewayHealth {
+  ownerUid: string
+  sdkConnected: boolean
+  friendsCount: number
+  queueDepth: number
+  cdp: CdpHealth
+}
+
+export interface HistoryMessage {
+  msgId?: string
+  senderUid: string
+  content?: string
+  createTime: number
+}
+
+export interface SparkFriendConfig {
+  uid: string
+  message: string
+}
+
+export interface SparkScheduleRow {
+  day: string
+  runAt: number
+  done: number
+  summary: string | null
+}
+
+export interface MessageLinkRow {
+  uid: string
+  conversationId: string
+}
+
+export interface TopicRow {
+  topicId: string
+  nickname: string
+}
+
+export interface TopicReverseRow {
+  uid: string
+  nickname: string
+}
+
+export interface AliasRow {
+  alias: string
+  uid: string
+  updatedAt: number
+}
+
+export interface MutedPeerRow {
+  uid: string
+  mutedAt: number
+}
+
+export interface GatewayLike {
+  ownerUid: string
+  listFriends(): PeerInfo[]
+  refreshFriends?(): Promise<PeerInfo[]>
+  resolveTarget?(target: { uid?: string; conversationId?: string; query?: string }): PeerInfo | null
+  formatPeerLabel?(uid: string): string
+  getChatHistory(
+    target: string | { uid?: string; conversationId?: string; query?: string },
+    count?: number,
+  ): Promise<HistoryMessage[]>
+  getHealth(): Promise<GatewayHealth>
+}
+
+export type FetchLike = typeof fetch
+export type Logger = (message: string) => void

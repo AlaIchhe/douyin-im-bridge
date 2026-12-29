@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify & Publish to npm (OIDC)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Verify tag matches package.json
+        id: meta
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const version = String(pkg.version ?? '').trim();
+          const tag = process.env.TAG_NAME ?? '';
+          if (!version || tag !== `v${version}`) {
+            console.error(`Tag mismatch: git tag "${tag}" != expected "v${version}"`);
+            process.exit(1);
+          }
+          const prerelease = version.includes('-') ? 'true' : 'false';
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\nprerelease=${prerelease}\n`);
+          EOF
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run full quality gate
+        run: npm run check
+
+      # Uses npm Trusted Publishing (GitHub OIDC, no NPM_TOKEN needed) with provenance.
+      # Skips cleanly if this exact version was already published (e.g. initial bootstrap release).
+      - name: Publish to npm with provenance
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          if npm view "douyin-im-bridge@${VERSION}" version >/dev/null 2>&1; then
+            echo "douyin-im-bridge@${VERSION} is already published on npm; skipping publish."
+            exit 0
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            npm publish --provenance --access public --tag next
+          else
+            npm publish --provenance --access public
+          fi
+
+  docker:
+    name: Build & Push GHCR Image
+    runs-on: ubuntu-latest
+    needs: [publish]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase GHCR image name
+        id: img
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "name=ghcr.io/${OWNER}/douyin-im-bridge" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.img.outputs.name }}:${{ github.ref_name }}
+            ${{ steps.img.outputs.name }}:latest
+
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [publish]
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const version = process.env.VERSION ?? '';
+          const raw = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8').replace(/\r\n/g, '\n') : '';
+          const lines = raw.split('\n');
+          const esc = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const re = new RegExp(`^##\\s+(?:\\[v?${esc}\\]|v?${esc}(?:\\s|$))`);
+          const start = lines.findIndex((l) => re.test(l));
+          let found = false;
+          if (start !== -1) {
+            let end = lines.length;
+            for (let i = start + 1; i < lines.length; i++) {
+              if (/^##\s+/.test(lines[i])) {
+                end = i;
+                break;
+              }
+            }
+            const body = lines.slice(start + 1, end).join('\n').trim();
+            if (body) {
+              found = true;
+              const full = `${body}\n\n---\n\n**npm**: [\`douyin-im-bridge@${version}\`](https://www.npmjs.com/package/douyin-im-bridge/v/${version})\n`;
+              fs.writeFileSync('release-notes.md', full, 'utf8');
+            }
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `found=${found}\n`);
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.publish.outputs.prerelease }}
+          HAS_NOTES: ${{ steps.notes.outputs.found }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME already exists; skipping."
+            exit 0
+          fi
+          args=(--title "$TAG_NAME")
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ "$HAS_NOTES" = "true" ]; then
+            gh release create "$TAG_NAME" "${args[@]}" --notes-file release-notes.md
+          else
+            gh release create "$TAG_NAME" "${args[@]}" --generate-notes
+          fi

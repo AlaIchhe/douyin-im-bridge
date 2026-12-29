@@ -1,0 +1,92 @@
+{
+  "dataDir": "./data",
+  "timezoneOffsetHours": 8,
+  "douyin": {
+    "cdpUrl": "http://127.0.0.1:33818",
+    "pageUrlPrefix": "https://www.douyin.com/",
+    "authMode": "cdp",
+    "ownerUid": "",
+    "cookieFile": "",
+    "deviceId": "",
+    "sendMinIntervalMs": 2000,
+    "verifyDelivery": true,
+    "allowScrollSearch": true
+  },
+  "adapters": {
+    "webhook": {
+      "enabled": true,
+      "host": "127.0.0.1",
+      "port": 18080,
+      "token": "change-me-strong-token",
+      "webhookUrl": "",
+      "webhookSecret": ""
+    },
+    "telegram": {
+      "enabled": false,
+      "botToken": "",
+      "apiBase": "https://api.telegram.org",
+      "chatId": "",
+      "useTopics": false,
+      "allowedUserIds": [],
+      "pollIntervalMs": 1500
+    },
+    "onebot11": {
+      "enabled": false,
+      "mode": "bridge-client",
+      "wsUrl": "ws://127.0.0.1:3001",
+      "accessToken": "",
+      "targetType": "private",
+      "targetId": "",
+      "allowedUserIds": [],
+      "serverHost": "127.0.0.1",
+      "serverPort": 18081
+    },
+    "discord": {
+      "enabled": false,
+      "botToken": "",
+      "channelId": "",
+      "useThreads": true,
+      "allowedUserIds": []
+    },
+    "feishu": {
+      "enabled": false,
+      "appId": "",
+      "appSecret": "",
+      "receiveIdType": "open_id",
+      "receiveId": "",
+      "verificationToken": "",
+      "callbackHost": "127.0.0.1",
+      "callbackPort": 18082,
+      "allowedOpenIds": []
+    },
+    "qqOfficial": {
+      "enabled": false,
+      "appId": "",
+      "secret": "",
+      "openid": "",
+      "callbackHost": "127.0.0.1",
+      "callbackPort": 18083
+    }
+  },
+  "plugins": {
+    "dailySpark": {
+      "enabled": false,
+      "windowStart": "00:05",
+      "windowEnd": "23:45",
+      "defaultMessage": "🔥",
+      "minJitterMs": 5000,
+      "maxJitterMs": 20000,
+      "friends": [
+        {
+          "uid": "1234567890",
+          "message": "🔥"
+        }
+      ]
+    },
+    "authAlert": {
+      "enabled": true,
+      "checkIntervalMs": 300000,
+      "cooldownMs": 3600000
+    }
+  }
+}

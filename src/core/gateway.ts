@@ -1,0 +1,333 @@
+import fs from 'node:fs'
+import { DouyinHttp, displayText, ImClient } from '@alemonjs/douyin/sdk'
+import type { BridgeConfig } from '../config.js'
+import type {
+  GatewayHealth,
+  GatewayLike,
+  HistoryMessage,
+  InboundEvent,
+  Logger,
+  OutboundRequest,
+  OutboundResult,
+  PeerInfo,
+} from '../types.js'
+import type { MessageBus } from './bus.js'
+import type { BridgeStore } from './store.js'
+import { type CdpInspectResult, inspectCdpSession, sendViaWebCdp } from './web-driver.js'
+
+interface RawInboundMessage {
+  serverMessageId?: string
+  msgId?: string
+  clientMessageId?: string
+  senderUid?: string
+  conversationId?: string
+  conversationType?: number
+  msgType?: number
+  messageType?: number
+  content?: string
+  createTime?: number
+}
+
+/**
+ * Hybrid Douyin Gateway:
+ * - Inbound: @alemonjs/douyin/sdk ImClient (real-time WebSocket + chat history readback)
+ * - Auth: Single-Login SSO from Chrome CDP cookies (with optional cookie-file fallback)
+ * - Outbound: Official Douyin Web UI via Chrome CDP (bypasses SDK 10509 send restriction)
+ */
+export class DouyinGateway implements GatewayLike {
+  readonly config: BridgeConfig
+  readonly store: BridgeStore
+  readonly bus: MessageBus
+  readonly sendFn: typeof sendViaWebCdp
+  readonly inspectFn: typeof inspectCdpSession
+  readonly log: Logger
+
+  client: ImClient | null = null
+  http: DouyinHttp | null = null
+  ownerUid = ''
+  readonly peers = new Map<string, PeerInfo>()
+  started = false
+
+  constructor({
+    config,
+    store,
+    bus,
+    sendFn = sendViaWebCdp,
+    inspectFn = inspectCdpSession,
+    log = console.log,
+  }: {
+    config: BridgeConfig
+    store: BridgeStore
+    bus: MessageBus
+    sendFn?: typeof sendViaWebCdp
+    inspectFn?: typeof inspectCdpSession
+    log?: Logger
+  }) {
+    this.config = config
+    this.store = store
+    this.bus = bus
+    this.sendFn = sendFn
+    this.inspectFn = inspectFn
+    this.log = log
+  }
+
+  async #resolveAuth(): Promise<{ ownerUid: string; cookieHeader: string; deviceId?: string }> {
+    const dy = this.config.douyin
+    if (dy.authMode === 'cookie-file') {
+      if (!dy.cookieFile || !fs.existsSync(dy.cookieFile)) {
+        throw new Error(`cookie file not found: ${dy.cookieFile}`)
+      }
+      const raw = JSON.parse(fs.readFileSync(dy.cookieFile, 'utf8')) as {
+        userId?: string
+        cookie?: string
+        device?: { deviceId?: string }
+      }
+      const ownerUid = String(dy.ownerUid || raw.userId || '')
+      if (!/^\d+$/.test(ownerUid) || !raw.cookie) {
+        throw new Error('cookie file missing userId or cookie')
+      }
+      return { ownerUid, cookieHeader: raw.cookie, deviceId: dy.deviceId || raw.device?.deviceId }
+    }
+
+    const info = await this.inspectFn({ cdpUrl: dy.cdpUrl, pageUrlPrefix: dy.pageUrlPrefix })
+    if (!info.reachable) throw new Error(`Chrome CDP unreachable at ${dy.cdpUrl}`)
+    if (!info.loggedIn || !info.cookieHeader) {
+      throw new Error(`Douyin Web is not logged in (${info.error || 'login required'})`)
+    }
+    const ownerUid = String(dy.ownerUid || info.ownerUid || '')
+    if (!/^\d+$/.test(ownerUid)) {
+      throw new Error('Could not determine ownerUid from CDP page; please open IM dialog once or set douyin.ownerUid')
+    }
+    return { ownerUid, cookieHeader: info.cookieHeader, deviceId: dy.deviceId || undefined }
+  }
+
+  #formatInboundMessage(raw: RawInboundMessage): InboundEvent {
+    let text = ''
+    let videoUrl = ''
+    const contentStr = String(raw.content || '')
+    const msgType = raw.msgType ?? raw.messageType ?? 7
+    try {
+      text = displayText(contentStr, msgType) || ''
+    } catch {
+      text = ''
+    }
+    if (!text) {
+      try {
+        const obj = JSON.parse(contentStr) as { text?: string; aweType?: unknown }
+        text = obj.text || ''
+      } catch {
+        text = contentStr
+      }
+    }
+    const itemId = contentStr.match(/"item_id"\s*:\s*"?(\d+)"?/)?.[1]
+    if (itemId) {
+      videoUrl = `https://www.douyin.com/video/${itemId}`
+    }
+    const finalText =
+      [text, videoUrl].filter(Boolean).join('\n').trim() || `[消息类型 ${raw.msgType ?? raw.messageType ?? 'unknown'}]`
+    const senderUid = String(raw.senderUid || '')
+    const peer = this.peers.get(senderUid) || this.store.findPeer(senderUid)
+    return {
+      msgId: String(raw.serverMessageId || raw.msgId || raw.clientMessageId || `${Date.now()}`),
+      ownerUid: this.ownerUid,
+      senderUid,
+      senderName: peer?.nickname || senderUid,
+      conversationId: String(raw.conversationId || peer?.conversationId || ''),
+      conversationType: raw.conversationType ?? 1,
+      text: finalText,
+      videoUrl: videoUrl || null,
+      rawContent: contentStr,
+      timestamp: raw.createTime ? (raw.createTime < 1e11 ? raw.createTime * 1000 : raw.createTime) : Date.now(),
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.started) return
+    const auth = await this.#resolveAuth()
+    this.ownerUid = auth.ownerUid
+    this.http = new DouyinHttp({ initialCookies: auth.cookieHeader })
+    this.client = new ImClient({
+      http: this.http,
+      userId: this.ownerUid,
+      cookies: this.http.getCookies(),
+      deviceId: auth.deviceId,
+    })
+
+    this.client.on('error', (err: unknown) => {
+      this.log(`[gateway] transport error: ${err instanceof Error ? err.message : String(err)}`)
+    })
+    this.client.on('close', () => {
+      this.log('[gateway] IM WebSocket disconnected')
+      this.bus.emitSystemAlert({
+        level: 'warn',
+        code: 'SDK_DISCONNECTED',
+        message: '抖音 IM 接收连接已断开，请检查网络或重新登录。',
+      })
+    })
+    this.client.on('message', (m: unknown) => {
+      const msg = m as RawInboundMessage
+      if ((msg.conversationType ?? 1) !== 1) return
+      if (String(msg.senderUid) === this.ownerUid) return
+      this.bus.emitInbound(this.#formatInboundMessage(msg))
+    })
+
+    await this.client.start()
+    await this.refreshFriends()
+
+    this.bus.setOutboundHandler((req) => this.#handleOutbound(req))
+    this.started = true
+    this.log(`[gateway] connected owner=${this.ownerUid} friends=${this.peers.size}`)
+  }
+
+  async refreshFriends(): Promise<PeerInfo[]> {
+    if (!this.client) return []
+    const list = await this.client.getFriendList()
+    this.peers.clear()
+    for (const f of list) {
+      const peer: PeerInfo = {
+        uid: String(f.uid),
+        nickname: String(f.nickname || f.uid),
+        conversationId: String(f.conversationId || ''),
+        conversationShortId: String(f.conversationShortId || ''),
+        address:
+          f.conversationId && f.conversationShortId
+            ? {
+                conversationId: String(f.conversationId),
+                conversationShortId: String(f.conversationShortId),
+                conversationType: 1,
+              }
+            : null,
+      }
+      this.peers.set(peer.uid, peer)
+      this.store.upsertPeer(peer)
+    }
+    return this.listFriends()
+  }
+
+  listFriends(): PeerInfo[] {
+    return [...this.peers.values()].map((p) => ({
+      uid: p.uid,
+      nickname: p.nickname,
+      conversationId: p.conversationId,
+      conversationShortId: p.conversationShortId,
+    }))
+  }
+
+  resolveTarget({
+    uid,
+    conversationId,
+    query,
+  }: {
+    uid?: string
+    conversationId?: string
+    query?: string
+  }): PeerInfo | null {
+    if (uid && this.peers.has(String(uid))) return this.peers.get(String(uid)) ?? null
+    if (conversationId) {
+      for (const p of this.peers.values()) {
+        if (p.conversationId === String(conversationId)) return p
+      }
+    }
+    if (query) {
+      const q = String(query).trim()
+      const aliasedUid = this.store.resolveAlias(q)
+      if (aliasedUid && this.peers.has(aliasedUid)) return this.peers.get(aliasedUid) ?? null
+      if (this.peers.has(q)) return this.peers.get(q) ?? null
+      const exactNames = [...this.peers.values()].filter((p) => p.nickname === q)
+      if (exactNames.length === 1 && exactNames[0]) return exactNames[0]
+      const stored = this.store.findPeer(q)
+      if (stored && this.peers.has(stored.uid)) return this.peers.get(stored.uid) ?? null
+    }
+    return null
+  }
+
+  formatPeerLabel(uid: string): string {
+    const peer = this.peers.get(String(uid)) || this.store.findPeer(String(uid))
+    const aliases = this.store.getAliasesForUid(String(uid))
+    const base = peer?.nickname || String(uid)
+    if (aliases[0] && aliases[0] !== base) {
+      return `${aliases[0]} (${base})`
+    }
+    return aliases[0] || base
+  }
+
+  async getChatHistory(
+    targetQuery: string | { uid?: string; conversationId?: string; query?: string },
+    count = 10,
+  ): Promise<HistoryMessage[]> {
+    if (!this.client) throw new Error('gateway client not connected')
+    const peer =
+      typeof targetQuery === 'string' ? this.resolveTarget({ query: targetQuery }) : this.resolveTarget(targetQuery)
+    if (!peer?.address) throw new Error('peer address not found')
+    return (await this.client.getChatHistory({ ...peer.address, count })) as unknown as HistoryMessage[]
+  }
+
+  async #handleOutbound(req: OutboundRequest): Promise<OutboundResult> {
+    const peer = this.resolveTarget(req)
+    if (!peer?.address) {
+      throw new Error(`target friend not found: ${req.uid || req.conversationId || req.query}`)
+    }
+    const text = String(req.text || '').trim()
+    if (!text) throw new Error('empty outbound message')
+    const dy = this.config.douyin
+    const result = await this.sendFn({
+      cdpUrl: dy.cdpUrl,
+      pageUrlPrefix: dy.pageUrlPrefix,
+      address: peer.address,
+      uid: peer.uid,
+      owner: this.ownerUid,
+      text,
+      client: this.client as unknown as {
+        getChatHistory(params: {
+          conversationId: string
+          conversationShortId: string
+          conversationType: number
+          count?: number
+        }): Promise<HistoryMessage[]>
+      } | null,
+      dryRun: Boolean(req.dryRun),
+      verifyDelivery: req.verifyDelivery ?? dy.verifyDelivery,
+      allowScrollSearch: dy.allowScrollSearch,
+    })
+    return {
+      ok: true,
+      uid: peer.uid,
+      nickname: peer.nickname,
+      conversationId: peer.conversationId,
+      serverMessageId: result.serverMessageId || null,
+      dryRun: Boolean(result.dryRun),
+    }
+  }
+
+  async getHealth(): Promise<GatewayHealth> {
+    const dy = this.config.douyin
+    let cdp: CdpInspectResult = { reachable: false, loggedIn: false }
+    try {
+      cdp = await this.inspectFn({ cdpUrl: dy.cdpUrl, pageUrlPrefix: dy.pageUrlPrefix })
+    } catch (e) {
+      cdp = { reachable: false, loggedIn: false, error: e instanceof Error ? e.message : String(e) }
+    }
+    return {
+      ownerUid: this.ownerUid,
+      sdkConnected: Boolean(this.client?.connected),
+      friendsCount: this.peers.size,
+      queueDepth: this.bus.getQueueDepth(),
+      cdp: {
+        reachable: cdp.reachable,
+        loggedIn: cdp.loggedIn,
+        webConversations: cdp.webConversationIds?.length ?? 0,
+        error: cdp.error || null,
+      },
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.started = false
+    if (this.client) {
+      try {
+        this.client.stop()
+      } catch {}
+      this.client = null
+    }
+  }
+}
