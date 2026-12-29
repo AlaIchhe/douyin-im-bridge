@@ -44,22 +44,28 @@ export interface ParsedSlashCommand {
   rest: string
 }
 
+const COMMAND_HEAD_REGEX = /^[/!]([a-zA-Z][a-zA-Z0-9_-]*)(?:@[a-zA-Z0-9_]+)?$/
+
 /**
- * Parses `/cmd@bot arg1 arg2` or `!cmd arg1 arg2`, preserving multiline bodies.
+ * Parses `/cmd@bot arg1 arg2` or `!cmd arg1 arg2` in linear O(n) time, preserving multiline bodies.
  */
 export function parseSlashCommand(input: string): ParsedSlashCommand | null {
   const raw = String(input || '').trim()
-  const match = raw.match(/^[/!]([a-zA-Z][a-zA-Z0-9_-]*)(?:@[a-zA-Z0-9_]+)?(?:\s+([\s\S]+))?$/)
+  if (!raw || (raw[0] !== '/' && raw[0] !== '!')) return null
+  const wsIdx = raw.search(/\s/)
+  const head = wsIdx === -1 ? raw : raw.slice(0, wsIdx)
+  const rest = wsIdx === -1 ? '' : raw.slice(wsIdx).trim()
+  const match = COMMAND_HEAD_REGEX.exec(head)
   if (!match?.[1]) return null
-  return { name: match[1].toLowerCase(), rest: (match[2] || '').trim() }
+  return { name: match[1].toLowerCase(), rest }
 }
 
 function splitFirstToken(str: string): [string, string] {
-  const m = String(str || '')
-    .trim()
-    .match(/^(\S+)(?:\s+([\s\S]+))?$/)
-  if (!m?.[1]) return ['', '']
-  return [m[1], (m[2] || '').trim()]
+  const trimmed = String(str || '').trim()
+  if (!trimmed) return ['', '']
+  const wsIdx = trimmed.search(/\s/)
+  if (wsIdx === -1) return [trimmed, '']
+  return [trimmed.slice(0, wsIdx), trimmed.slice(wsIdx).trim()]
 }
 
 function formatHistoryMessage(m: HistoryMessage, ownerUid: string, peerLabel: string, tzOffsetHours: number): string {

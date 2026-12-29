@@ -35,6 +35,17 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.end(body)
 }
 
+function toPublicError(err: unknown): { status: number; code: string } {
+  const msg = err instanceof Error ? err.message : ''
+  if (msg === 'invalid json') return { status: 400, code: 'invalid_json' }
+  if (msg === 'payload too large') return { status: 413, code: 'payload_too_large' }
+  if (msg === 'empty outbound message') return { status: 400, code: 'empty_message' }
+  if (msg.startsWith('target friend not found') || msg === 'peer address not found') {
+    return { status: 404, code: 'peer_not_found' }
+  }
+  return { status: 400, code: 'request_failed' }
+}
+
 /**
  * Universal HTTP REST + Outbound Webhook (HMAC-SHA256) + Bidirectional WebSocket adapter.
  */
@@ -111,9 +122,11 @@ export class WebhookAdapter extends BaseAdapter<WebhookAdapterConfig> {
           sendJson(res, 200, { ok: true, reply })
           return
         }
-        sendJson(res, 404, { ok: false, error: 'not found' })
+        sendJson(res, 404, { ok: false, error: 'not_found' })
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) })
+        this.log(`[adapter:webhook] http error: ${err instanceof Error ? err.message : String(err)}`)
+        const pub = toPublicError(err)
+        sendJson(res, pub.status, { ok: false, error: pub.code })
       }
     })
 
@@ -157,12 +170,13 @@ export class WebhookAdapter extends BaseAdapter<WebhookAdapterConfig> {
             })
             ws.send(JSON.stringify({ type: 'command_result', id: msg.id ?? null, ok: true, reply }))
           } catch (err) {
+            this.log(`[adapter:webhook] ws command error: ${err instanceof Error ? err.message : String(err)}`)
             ws.send(
               JSON.stringify({
                 type: 'command_result',
                 id: msg.id ?? null,
                 ok: false,
-                error: err instanceof Error ? err.message : String(err),
+                error: toPublicError(err).code,
               }),
             )
           }
@@ -180,12 +194,13 @@ export class WebhookAdapter extends BaseAdapter<WebhookAdapterConfig> {
             })
             ws.send(JSON.stringify({ type: 'send_result', id: msg.id ?? null, ...result }))
           } catch (err) {
+            this.log(`[adapter:webhook] ws send error: ${err instanceof Error ? err.message : String(err)}`)
             ws.send(
               JSON.stringify({
                 type: 'send_result',
                 id: msg.id ?? null,
                 ok: false,
-                error: err instanceof Error ? err.message : String(err),
+                error: toPublicError(err).code,
               }),
             )
           }

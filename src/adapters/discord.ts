@@ -5,6 +5,9 @@ import { BaseAdapter, type BaseAdapterOptions } from './base.js'
 
 const DISCORD_API = 'https://discord.com/api/v10'
 const DISCORD_GATEWAY = 'wss://gateway.discord.gg/?v=10&encoding=json'
+const MIN_HEARTBEAT_MS = 5_000
+const MAX_HEARTBEAT_MS = 300_000
+const DEFAULT_HEARTBEAT_MS = 41_250
 
 export interface DiscordMessage {
   id: string
@@ -74,7 +77,11 @@ export class DiscordAdapter extends BaseAdapter<DiscordAdapterConfig> {
       if (pkt.s != null) this.seq = pkt.s
 
       if (pkt.op === 10) {
-        const interval = Number(pkt.d?.heartbeat_interval || 41250)
+        const rawInterval = Number(pkt.d?.heartbeat_interval)
+        const interval =
+          Number.isFinite(rawInterval) && rawInterval >= MIN_HEARTBEAT_MS && rawInterval <= MAX_HEARTBEAT_MS
+            ? Math.trunc(rawInterval)
+            : DEFAULT_HEARTBEAT_MS
         if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)
         this.heartbeatTimer = setInterval(() => {
           if (ws.readyState === 1) ws.send(JSON.stringify({ op: 1, d: this.seq }))

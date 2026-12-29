@@ -84,11 +84,14 @@ function makeFixture() {
 }
 
 describe('Slash Command System', () => {
-  it('parses / and ! prefixes, @bot suffix, and multiline args', () => {
+  it('parses / and ! prefixes, @bot suffix, multiline args, and stays O(n) on adversarial whitespace', () => {
     expect(parseSlashCommand('/help')).toEqual({ name: 'help', rest: '' })
     expect(parseSlashCommand('/friends@my_douyin_bot Alice')).toEqual({ name: 'friends', rest: 'Alice' })
     expect(parseSlashCommand('!to 小明 第一行\n第二行')).toEqual({ name: 'to', rest: '小明 第一行\n第二行' })
     expect(parseSlashCommand('hello world')).toBeNull()
+    const start = Date.now()
+    expect(parseSlashCommand(`!A ${'  '.repeat(20_000)}!`)).toEqual({ name: 'a', rest: '!' })
+    expect(Date.now() - start).toBeLessThan(200)
   })
 
   it('covers alias, focus/chat, history, refresh, mute, dryrun, whoami, and status', async () => {
