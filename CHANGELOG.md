@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-29
+
+### Security
+- Replaced polynomial-backtracking regular expressions in `parseSlashCommand` and `splitFirstToken` (`src/core/commands.ts`) with linear `O(n)` whitespace-index parsing to eliminate ReDoS vectors (`js/polynomial-redos`).
+- Sanitized HTTP and WebSocket error responses in `WebhookAdapter` (`src/adapters/webhook.ts`) via static public error codes while keeping raw diagnostic details in server logs (`js/stack-trace-exposure`).
+- Clamped remote Discord Gateway `heartbeat_interval` values in `DiscordAdapter` (`src/adapters/discord.ts`) to `[5_000, 300_000]` ms with fallback to `41_250` ms to prevent timer resource exhaustion (`js/resource-exhaustion`).
+
+### Changed
+- Upgraded devDependencies: `typescript` to `7.1.2` and `@types/node` to `26.6.12`.
+- Added regression test coverage for adversarial whitespace inputs in command parsing (`tests/commands.test.ts`).
+
 ## [1.0.1] - 2026-12-29
 
 ### Fixed
