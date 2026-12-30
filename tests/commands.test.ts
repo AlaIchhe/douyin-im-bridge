@@ -169,6 +169,60 @@ describe('Slash Command System', () => {
     store.close()
   })
 
+  it('reports Bilibili video upload results for /to and /dryrun', async () => {
+    const store = new BridgeStore(':memory:')
+    const bus = new MessageBus({ store, sendMinIntervalMs: 0, sleep: async () => {} })
+    const requests: OutboundRequest[] = []
+    bus.setOutboundHandler(async (req) => {
+      requests.push(req)
+      return {
+        ok: true,
+        uid: req.uid || '200',
+        nickname: 'Alice',
+        conversationId: '0:1:100:200',
+        serverMessageId: req.dryRun ? null : 'video-msg-1',
+        dryRun: Boolean(req.dryRun),
+        mediaKind: 'video',
+        mediaTitle: '测试视频',
+      }
+    })
+    const peer: PeerInfo = {
+      uid: '200',
+      nickname: 'Alice',
+      conversationId: '0:1:100:200',
+      conversationShortId: '991',
+    }
+    store.upsertPeer(peer)
+    const gateway: GatewayLike = {
+      ownerUid: '100',
+      listFriends: () => [peer],
+      resolveTarget: ({ uid, query }: { uid?: string; query?: string }) =>
+        uid === peer.uid || query === peer.nickname ? peer : null,
+      getChatHistory: async () => [],
+      getHealth: async () => ({
+        ownerUid: '100',
+        sdkConnected: true,
+        friendsCount: 1,
+        queueDepth: 0,
+        cdp: { reachable: true, loggedIn: true },
+      }),
+    }
+    const engine = new CommandEngine({ adapterName: 'qqOfficial', store, bus, gateway })
+    const url = 'https://www.bilibili.com/video/BV1Ab2Cd3Ef4'
+    try {
+      const sent = await engine.execute(`/to Alice ${url}`, { contextId: 'media-test' })
+      expect(sent).toContain('已发送视频给 Alice')
+      expect(sent).toContain('测试视频')
+      expect(requests[0]?.text).toBe(url)
+      const dry = await engine.execute(`/dryrun Alice ${url}`, { contextId: 'media-test' })
+      expect(dry).toContain('演练校验通过')
+      expect(dry).toContain('测试视频')
+      expect(requests[1]?.dryRun).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
+
   it('handles all /spark subcommands cleanly', async () => {
     const { store, bus, gateway, sent, baseCfg } = makeFixture()
     const cmd = new CommandEngine({

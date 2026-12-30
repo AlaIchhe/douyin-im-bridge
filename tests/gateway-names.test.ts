@@ -1,8 +1,52 @@
+import { ImClient } from '@alemonjs/douyin/sdk'
 import { expect, it, vi } from 'vitest'
 import { parseConfig } from '../src/config.js'
 import { MessageBus } from '../src/core/bus.js'
 import { DouyinGateway } from '../src/core/gateway.js'
 import { BridgeStore } from '../src/core/store.js'
+
+it('repairs inherited push IDs only in verified private rooms before mute and reply mapping', async () => {
+  const ownerUid = '1000000000000001'
+  const senderUid = '9000000000000002'
+  const conversationId = `0:1:123456789012:${ownerUid}`
+  const uid = '123456789012'
+  const store = new BridgeStore(':memory:')
+  const bus = new MessageBus({ store })
+  const inbound = vi.fn()
+  bus.on('inbound', inbound)
+  const gateway = new DouyinGateway({
+    config: parseConfig({}),
+    store,
+    bus,
+    log: () => {},
+    inspectFn: async () => ({ reachable: true, loggedIn: true, ownerUid, cookieHeader: 'test=1' }),
+  })
+  vi.spyOn(ImClient.prototype, 'start').mockResolvedValue(undefined)
+  vi.spyOn(ImClient.prototype, 'stop').mockImplementation(() => {})
+  vi.spyOn(ImClient.prototype, 'getFriendList').mockResolvedValue([
+    { uid, nickname: 'Alice', conversationId, conversationShortId: '991' },
+  ] as Awaited<ReturnType<ImClient['getFriendList']>>)
+  try {
+    await gateway.start()
+    const msg = { senderUid, conversationId, msgId: '1', content: '{"text":"test"}' }
+    const client = gateway.client as unknown as import('node:events').EventEmitter
+    client.emit('message', msg)
+    expect(inbound).toHaveBeenCalledWith(
+      expect.objectContaining({ senderUid: uid, senderName: 'Alice', conversationId }),
+    )
+    store.mutePeer(uid)
+    client.emit('message', { ...msg, msgId: '2' })
+    client.emit('message', { ...msg, msgId: '3', senderUid: ownerUid })
+    client.emit('message', { ...msg, msgId: '4', conversationType: 2 })
+    expect(inbound).toHaveBeenCalledTimes(1)
+    client.emit('message', { ...msg, conversationId: `0:1:${uid}:999` })
+    expect(inbound).toHaveBeenLastCalledWith(expect.objectContaining({ senderUid }))
+  } finally {
+    await gateway.stop()
+    vi.restoreAllMocks()
+    store.close()
+  }
+})
 
 it('matches web names by conversation, preserves SDK names and survives CDP outages', async () => {
   const store = new BridgeStore(':memory:')

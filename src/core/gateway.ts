@@ -4,6 +4,7 @@ import { DouyinHttp, displayText, ImClient } from '@alemonjs/douyin/sdk'
 import type { BridgeConfig } from '../config.js'
 import type {
   DownloadedShareMedia,
+  FetchLike,
   GatewayHealth,
   GatewayLike,
   HistoryMessage,
@@ -13,11 +14,12 @@ import type {
   OutboundResult,
   PeerInfo,
 } from '../types.js'
+import { downloadBilibiliVideo, fetchBilibiliVideoInfo, resolveBilibiliVideoLink } from './bilibili-media.js'
 import type { MessageBus } from './bus.js'
 import { formatDynamicCard } from './dynamic-card.js'
-import { parseShareCardMetadata, resolveShareMedia } from './share-media.js'
+import { downloadQqImage, parseShareCardMetadata, resolveShareMedia } from './share-media.js'
 import type { BridgeStore } from './store.js'
-import { type CdpInspectResult, inspectCdpSession, sendViaWebCdp } from './web-driver.js'
+import { type CdpInspectResult, inspectCdpSession, sendMediaViaWebCdp, sendViaWebCdp } from './web-driver.js'
 
 interface RawInboundMessage {
   serverMessageId?: string
@@ -43,6 +45,9 @@ export class DouyinGateway implements GatewayLike {
   readonly store: BridgeStore
   readonly bus: MessageBus
   readonly sendFn: typeof sendViaWebCdp
+  readonly sendMediaFn: typeof sendMediaViaWebCdp
+  readonly downloadBilibiliFn: typeof downloadBilibiliVideo
+  readonly fetchImpl: FetchLike
   readonly inspectFn: typeof inspectCdpSession
   readonly log: Logger
 
@@ -58,6 +63,9 @@ export class DouyinGateway implements GatewayLike {
     store,
     bus,
     sendFn = sendViaWebCdp,
+    sendMediaFn = sendMediaViaWebCdp,
+    downloadBilibiliFn = downloadBilibiliVideo,
+    fetchImpl = fetch,
     inspectFn = inspectCdpSession,
     log = console.log,
   }: {
@@ -65,6 +73,9 @@ export class DouyinGateway implements GatewayLike {
     store: BridgeStore
     bus: MessageBus
     sendFn?: typeof sendViaWebCdp
+    sendMediaFn?: typeof sendMediaViaWebCdp
+    downloadBilibiliFn?: typeof downloadBilibiliVideo
+    fetchImpl?: FetchLike
     inspectFn?: typeof inspectCdpSession
     log?: Logger
   }) {
@@ -72,6 +83,9 @@ export class DouyinGateway implements GatewayLike {
     this.store = store
     this.bus = bus
     this.sendFn = sendFn
+    this.sendMediaFn = sendMediaFn
+    this.downloadBilibiliFn = downloadBilibiliFn
+    this.fetchImpl = fetchImpl
     this.inspectFn = inspectFn
     this.log = log
   }
@@ -106,6 +120,21 @@ export class DouyinGateway implements GatewayLike {
     return { ownerUid, cookieHeader: info.cookieHeader, deviceId: dy.deviceId || undefined }
   }
 
+  #inboundUid(raw: RawInboundMessage): string {
+    const sender = String(raw.senderUid || '')
+    // Android Frontier SDK skips UIDs shorter than 15 digits and can inherit
+    // an unrelated envelope number. Only repair a verified one-to-one room.
+    if (sender === this.ownerUid || !/^\d{15,}$/.test(sender) || this.ownerUid.length < 15) return sender
+    const room = raw.conversationId || ''
+    const match = /^0:1:(\d+):(\d+)$/.exec(room)
+    if (!match) return sender
+    const [, a, b] = match
+    const uid = a === this.ownerUid ? b : b === this.ownerUid ? a : undefined
+    if (!uid || uid.length >= 15) return sender
+    const peer = this.peers.get(uid) ?? this.store.findPeer(room)
+    return peer?.uid === uid && peer.conversationId === room ? uid : sender
+  }
+
   #formatInboundMessage(raw: RawInboundMessage): InboundEvent {
     let text = ''
     let videoUrl = ''
@@ -137,7 +166,7 @@ export class DouyinGateway implements GatewayLike {
     }
     const finalText =
       [text, videoUrl].filter(Boolean).join('\n').trim() || `[消息类型 ${raw.msgType ?? raw.messageType ?? 'unknown'}]`
-    const senderUid = String(raw.senderUid || '')
+    const senderUid = this.#inboundUid(raw)
     const peer = this.peers.get(senderUid) || this.store.findPeer(senderUid)
     return {
       msgId: String(raw.serverMessageId || raw.msgId || raw.clientMessageId || `${Date.now()}`),
@@ -149,6 +178,7 @@ export class DouyinGateway implements GatewayLike {
       text: finalText,
       videoUrl: videoUrl || null,
       shareCard,
+      messageType: msgType,
       rawContent: contentStr,
       timestamp: raw.createTime ? (raw.createTime < 1e11 ? raw.createTime * 1000 : raw.createTime) : Date.now(),
     }
@@ -340,8 +370,85 @@ export class DouyinGateway implements GatewayLike {
       throw new Error(`target friend not found: ${req.uid || req.conversationId || req.query}`)
     }
     const text = String(req.text || '').trim()
-    if (!text) throw new Error('empty outbound message')
     const dy = this.config.douyin
+    if (req.qqImageUrl) {
+      if (text || req.source !== 'qqOfficial' || (req.conversationId && req.conversationId !== peer.conversationId)) {
+        throw new Error('invalid QQ image request')
+      }
+      const image = await downloadQqImage(req.qqImageUrl, this.fetchImpl)
+      const result = await this.sendMediaFn({
+        cdpUrl: dy.cdpUrl,
+        pageUrlPrefix: dy.pageUrlPrefix,
+        address: peer.address,
+        uid: peer.uid,
+        owner: this.ownerUid,
+        image,
+        client: this.client,
+        dryRun: Boolean(req.dryRun),
+        verifyDelivery: true,
+        allowScrollSearch: dy.allowScrollSearch,
+      })
+      return {
+        ok: true,
+        uid: peer.uid,
+        nickname: peer.nickname,
+        conversationId: peer.conversationId,
+        serverMessageId: result.serverMessageId || null,
+        dryRun: Boolean(result.dryRun),
+        mediaKind: 'image',
+      }
+    }
+    if (!text) throw new Error('empty outbound message')
+    const bilibiliLink = await resolveBilibiliVideoLink(text, { fetchImpl: this.fetchImpl })
+    if (bilibiliLink) {
+      if (!peer.address) throw new Error('peer address not found')
+      if (req.dryRun) {
+        const info = await fetchBilibiliVideoInfo(text, { fetchImpl: this.fetchImpl })
+        return {
+          ok: true,
+          uid: peer.uid,
+          nickname: peer.nickname,
+          conversationId: peer.conversationId,
+          serverMessageId: null,
+          dryRun: true,
+          mediaKind: 'video',
+          mediaTitle: info.title,
+        }
+      }
+      const video = await this.downloadBilibiliFn(text, path.join(this.config.dataDir || './data', 'bilibili-media'), {
+        fetchImpl: this.fetchImpl,
+        log: this.log,
+      })
+      const result = await this.sendMediaFn({
+        cdpUrl: dy.cdpUrl,
+        pageUrlPrefix: dy.pageUrlPrefix,
+        address: peer.address,
+        uid: peer.uid,
+        owner: this.ownerUid,
+        mediaPath: video.path,
+        client: this.client as unknown as {
+          getChatHistory(params: {
+            conversationId: string
+            conversationShortId: string
+            conversationType: number
+            count?: number
+          }): Promise<HistoryMessage[]>
+        } | null,
+        dryRun: false,
+        verifyDelivery: req.verifyDelivery ?? dy.verifyDelivery,
+        allowScrollSearch: dy.allowScrollSearch,
+      })
+      return {
+        ok: true,
+        uid: peer.uid,
+        nickname: peer.nickname,
+        conversationId: peer.conversationId,
+        serverMessageId: result.serverMessageId || null,
+        dryRun: Boolean(result.dryRun),
+        mediaKind: 'video',
+        mediaTitle: video.title,
+      }
+    }
     const result = await this.sendFn({
       cdpUrl: dy.cdpUrl,
       pageUrlPrefix: dy.pageUrlPrefix,

@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { type Browser, chromium, type ElementHandle, type Locator, type Page } from 'playwright-core'
 import type { ConversationAddress, HistoryMessage } from '../types.js'
 
@@ -13,7 +15,14 @@ export const WEB_SELECTORS = {
   msgInput: '[data-e2e=msg-input]',
   editableBox: '[contenteditable=true]:visible',
   backBtn: '[class*=StackTitleBarbackBtn]:visible',
+  mediaFileInput: '.MsgInputFileUploadim-saas-fileUploader input[type=file].semi-upload-hidden-input',
+  sendFileDialog: '.MsgInputSendFileModalbox',
+  sendFileTitle: '.MsgInputSendFileModalitemContentTitle',
+  sendFileConfirm: '.MsgInputSendFileModalbtnSure',
+  sendFileCancel: '.MsgInputSendFileModalbtnCancle',
 } as const
+
+const MAX_WEB_MEDIA_BYTES = 500 * 1024 * 1024
 
 export interface CdpInspectResult {
   reachable: boolean
@@ -52,6 +61,100 @@ export interface WebSendResult {
   serverMessageId?: string
   verified?: boolean
   dryRun?: boolean
+}
+
+export interface WebMediaSendOptions {
+  cdpUrl?: string
+  pageUrlPrefix?: string
+  address: ConversationAddress
+  uid: string
+  owner: string
+  mediaPath?: string
+  image?: { buffer: Buffer; name: string; mimeType: string }
+  client?: WebSendClient | null
+  dryRun?: boolean
+  verifyDelivery?: boolean
+  allowScrollSearch?: boolean
+}
+
+interface PreparedConversation {
+  browser: Browser
+  page: Page
+  panel: Locator
+  room: Locator
+  box: Locator
+  verifyRecipient: () => Promise<void>
+  readDraft: () => Promise<string>
+}
+
+function validAddress(id: string, owner: string, uid: string): boolean {
+  return (
+    /^\d+:\d+:\d+:\d+$/.test(String(id || '')) &&
+    [String(owner), String(uid)].every((x) => id.split(':').slice(2).includes(x)) &&
+    String(owner) !== String(uid)
+  )
+}
+
+async function connectToTargetConversation({
+  cdpUrl = 'http://127.0.0.1:33818',
+  pageUrlPrefix = 'https://www.douyin.com/',
+  address,
+  allowScrollSearch = true,
+}: {
+  cdpUrl?: string
+  pageUrlPrefix?: string
+  address: ConversationAddress
+  allowScrollSearch?: boolean
+}): Promise<PreparedConversation> {
+  const browser = await chromium.connectOverCDP(cdpUrl, { timeout: 5000 })
+  try {
+    const pages = findDouyinPages(browser, pageUrlPrefix)
+    const p = pages[0]
+    if (!p) throw new Error('no Douyin tab found')
+    p.setDefaultTimeout(5000)
+
+    if (await p.locator(WEB_SELECTORS.loginPanel).count()) {
+      throw new Error('login required')
+    }
+
+    const panel = p.locator(WEB_SELECTORS.imDialog)
+    if (!(await panel.isVisible())) {
+      await p.locator(WEB_SELECTORS.imEntry).click()
+      await panel.waitFor({ state: 'visible' })
+    }
+
+    const id = address.conversationId
+    const room = panel.locator(`${WEB_SELECTORS.msgInput}:visible`)
+    if ((await room.count()) && (await room.evaluate(extractRoomIdFromElement)) !== id) {
+      await panel.locator(WEB_SELECTORS.backBtn).click()
+    }
+
+    if (!(await room.count()) || (await room.evaluate(extractRoomIdFromElement)) !== id) {
+      await panel.locator(`${WEB_SELECTORS.conversationItem}:visible`).first().waitFor()
+      const targetRow = await locateConversationItem(panel, id, allowScrollSearch)
+      if ((await targetRow.evaluate(extractRoomIdFromElement)) !== id) {
+        throw new Error('conversation changed before click')
+      }
+      await targetRow.click({ timeout: 3000 })
+    }
+
+    const box = room.locator(WEB_SELECTORS.editableBox)
+    await box.waitFor()
+
+    const verifyRecipient = async (): Promise<void> => {
+      const currentRoom = await room.evaluate(extractRoomIdFromElement)
+      if (currentRoom !== id || new URL(p.url()).origin !== 'https://www.douyin.com') {
+        throw new Error('recipient mismatch')
+      }
+    }
+
+    const readDraft = async (): Promise<string> => (await box.innerText()).replace(/[\u200b\ufeff]/g, '').trim()
+
+    return { browser, page: p, panel, room, box, verifyRecipient, readDraft }
+  } catch (err) {
+    await browser.close().catch(() => {})
+    throw err
+  }
 }
 
 function extractRoomIdFromElement(el: Node): string | null {
@@ -247,6 +350,26 @@ async function locateConversationItem(
   throw new Error('conversation not found after scrolling')
 }
 
+async function attachMediaFile(page: Page, fileInput: Locator, mediaPath: string): Promise<void> {
+  const marker = 'data-bridge-upload-target'
+  await fileInput.evaluate((el, attr) => el.setAttribute(attr, 'pending'), marker)
+  const cdp = await page.context().newCDPSession(page)
+  try {
+    const { root } = await cdp.send('DOM.getDocument', { depth: 0 })
+    const { nodeId } = await cdp.send('DOM.querySelector', {
+      nodeId: root.nodeId,
+      selector: `input[${marker}="pending"]`,
+    })
+    if (!nodeId) throw new Error('media upload input not found')
+    // Chromium shares the container filesystem with this process, so pass
+    // the path directly instead of Playwright's 50MB CDP file upload limit.
+    await cdp.send('DOM.setFileInputFiles', { files: [mediaPath], nodeId })
+  } finally {
+    await cdp.detach().catch(() => {})
+    await fileInput.evaluate((el, attr) => el.removeAttribute(attr), marker).catch(() => {})
+  }
+}
+
 /**
  * Send a text message through the official Douyin Web UI via Chrome CDP,
  * with strict recipient verification, draft-empty guard, and optional SDK history readback.
@@ -264,58 +387,18 @@ export async function sendViaWebCdp({
   allowScrollSearch = true,
 }: WebSendOptions): Promise<WebSendResult> {
   const id = address?.conversationId
-  if (
-    !/^\d+:\d+:\d+:\d+$/.test(String(id || '')) ||
-    ![String(owner), String(uid)].every((x) => id.split(':').slice(2).includes(x)) ||
-    String(owner) === String(uid) ||
-    !String(text || '').trim()
-  ) {
+  if (!validAddress(id, owner, uid) || !String(text || '').trim()) {
     throw new Error('invalid destination or empty message')
   }
 
-  const browser = await chromium.connectOverCDP(cdpUrl, { timeout: 5000 })
+  const prepared = await connectToTargetConversation({
+    cdpUrl,
+    pageUrlPrefix,
+    address,
+    allowScrollSearch,
+  })
+  const { browser, page: p, box, verifyRecipient, readDraft } = prepared
   try {
-    const pages = findDouyinPages(browser, pageUrlPrefix)
-    const p = pages[0]
-    if (!p) throw new Error('no Douyin tab found')
-    p.setDefaultTimeout(5000)
-
-    if (await p.locator(WEB_SELECTORS.loginPanel).count()) {
-      throw new Error('login required')
-    }
-
-    const panel = p.locator(WEB_SELECTORS.imDialog)
-    if (!(await panel.isVisible())) {
-      await p.locator(WEB_SELECTORS.imEntry).click()
-      await panel.waitFor({ state: 'visible' })
-    }
-
-    const room = panel.locator(`${WEB_SELECTORS.msgInput}:visible`)
-    if ((await room.count()) && (await room.evaluate(extractRoomIdFromElement)) !== id) {
-      await panel.locator(WEB_SELECTORS.backBtn).click()
-    }
-
-    if (!(await room.count()) || (await room.evaluate(extractRoomIdFromElement)) !== id) {
-      await panel.locator(`${WEB_SELECTORS.conversationItem}:visible`).first().waitFor()
-      const targetRow = await locateConversationItem(panel, id, allowScrollSearch)
-      if ((await targetRow.evaluate(extractRoomIdFromElement)) !== id) {
-        throw new Error('conversation changed before click')
-      }
-      await targetRow.click({ timeout: 3000 })
-    }
-
-    const box = room.locator(WEB_SELECTORS.editableBox)
-    await box.waitFor()
-
-    const verifyRecipient = async (): Promise<void> => {
-      const currentRoom = await room.evaluate(extractRoomIdFromElement)
-      if (currentRoom !== id || new URL(p.url()).origin !== 'https://www.douyin.com') {
-        throw new Error('recipient mismatch')
-      }
-    }
-
-    const readDraft = async (): Promise<string> => (await box.innerText()).replace(/[\u200b\ufeff]/g, '').trim()
-
     await verifyRecipient()
     if ((await readDraft()) || (await box.locator('img,video').count())) {
       throw new Error('draft present in input box')
@@ -362,6 +445,143 @@ export async function sendViaWebCdp({
 
     return { statusCode: 0, serverMessageId: `cdp-${Date.now()}` }
   } finally {
-    await browser.close()
+    await browser.close().catch(() => {})
+  }
+}
+
+/**
+ * Send a local MP4 through the Douyin Web private chat file uploader.
+ * The uploader opens a confirmation dialog; dryRun attaches and cancels it
+ * without clicking send, so recipient and UI checks can be tested safely.
+ */
+export async function sendMediaViaWebCdp({
+  cdpUrl = 'http://127.0.0.1:33818',
+  pageUrlPrefix = 'https://www.douyin.com/',
+  address,
+  uid,
+  owner,
+  mediaPath = '',
+  image,
+  client = null,
+  dryRun = false,
+  verifyDelivery = true,
+  allowScrollSearch = true,
+}: WebMediaSendOptions): Promise<WebSendResult> {
+  const id = address?.conversationId
+  if (!validAddress(id, owner, uid)) throw new Error('invalid destination')
+  let size: number
+  if (image) {
+    size = image.buffer.length
+    if (mediaPath || !size || size > 10 * 1024 * 1024 || !/^image\/(jpeg|png|gif|webp)$/.test(image.mimeType))
+      throw new Error('invalid image')
+    if (!dryRun && (!client || !verifyDelivery)) throw new Error('image delivery verification required')
+  } else {
+    if (!String(mediaPath || '').trim()) throw new Error('empty media path')
+
+    let stat: Awaited<ReturnType<typeof fs.stat>>
+    try {
+      stat = await fs.stat(mediaPath)
+    } catch {
+      throw new Error('media file not found')
+    }
+    if (!stat.isFile() || stat.size === 0) throw new Error('media file is empty')
+    if (stat.size > MAX_WEB_MEDIA_BYTES) throw new Error('media file exceeds the 500MB upload limit')
+    const head = await fs.open(mediaPath, 'r').then(async (handle) => {
+      try {
+        const buffer = Buffer.alloc(16)
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+        return buffer.subarray(0, bytesRead)
+      } finally {
+        await handle.close()
+      }
+    })
+    if (head.length < 12 || head.subarray(4, 8).toString('latin1') !== 'ftyp') {
+      throw new Error('only MP4 videos are supported')
+    }
+    size = Number(stat.size)
+  }
+
+  const prepared = await connectToTargetConversation({
+    cdpUrl,
+    pageUrlPrefix,
+    address,
+    allowScrollSearch,
+  })
+  const { browser, page: p, room, box, verifyRecipient, readDraft } = prepared
+  const dialog = p.locator(WEB_SELECTORS.sendFileDialog)
+  let confirmed = false
+  let attached = false
+  try {
+    await verifyRecipient()
+    if ((await readDraft()) || (await box.locator('img,video').count())) {
+      throw new Error('draft present in input box')
+    }
+    if (await dialog.isVisible().catch(() => false)) throw new Error('media preview already open')
+
+    let beforeIds = new Set<string>()
+    if (!dryRun && verifyDelivery && client) {
+      const before = await client.getChatHistory({ ...address, count: 10 })
+      beforeIds = new Set(before.map((m) => String(m.msgId)))
+    }
+
+    const fileInput = room.locator(WEB_SELECTORS.mediaFileInput).first()
+    if (!(await fileInput.count())) throw new Error('media upload input not found')
+    const fileName = image?.name ?? path.basename(mediaPath)
+    await verifyRecipient()
+    if ((await readDraft()) || (await box.locator('img,video').count()))
+      throw new Error('draft changed before attachment')
+    if (image) await fileInput.setInputFiles(image)
+    else await attachMediaFile(p, fileInput, mediaPath)
+    attached = true
+    await dialog.waitFor({ state: 'visible', timeout: 15_000 })
+    const shownNames = (await dialog.locator(WEB_SELECTORS.sendFileTitle).allInnerTexts()).map((s) => s.trim())
+    if (shownNames.length !== 1 || shownNames[0] !== fileName) throw new Error('media preview filename mismatch')
+    if ((await readDraft()) || (await box.locator('img,video').count()))
+      throw new Error('draft changed before confirmation')
+    await verifyRecipient()
+
+    if (dryRun) {
+      await dialog.locator(WEB_SELECTORS.sendFileCancel).click()
+      await dialog.waitFor({ state: 'hidden', timeout: 5000 })
+      return { statusCode: 0, dryRun: true, verified: true }
+    }
+
+    await dialog.locator(WEB_SELECTORS.sendFileConfirm).click()
+    confirmed = true
+
+    if (verifyDelivery && client) {
+      const maxWaitMs = image ? 45000 : Math.min(10 * 60_000, Math.max(180_000, Math.ceil(size / (1024 * 1024)) * 3000))
+      const deadline = Date.now() + maxWaitMs
+      let delay = 1500
+      while (Date.now() < deadline) {
+        await p.waitForTimeout(Math.min(delay, 10_000))
+        const hist = await client.getChatHistory({ ...address, count: 10 })
+        const match = hist.find(
+          (x) =>
+            String(x.senderUid) === String(owner) &&
+            x.msgId &&
+            !beforeIds.has(String(x.msgId)) &&
+            (!image || Number(x.msgType) === 27),
+        )
+        if (match?.msgId) return { statusCode: 0, serverMessageId: String(match.msgId) }
+        delay = Math.min(10_000, delay + 1500)
+      }
+      throw new Error('media delivery unconfirmed by chat history')
+    }
+
+    const closed = await dialog
+      .waitFor({ state: 'hidden', timeout: 300_000 })
+      .then(() => true)
+      .catch(() => false)
+    if (!closed) throw new Error('video upload dialog did not close')
+    return { statusCode: 0, serverMessageId: `cdp-media-${Date.now()}` }
+  } finally {
+    if (attached && !confirmed && (await dialog.isVisible().catch(() => false))) {
+      await dialog
+        .locator(WEB_SELECTORS.sendFileCancel)
+        .click({ timeout: 2000 })
+        .catch(() => {})
+    }
+    await browser.close().catch(() => {})
   }
 }

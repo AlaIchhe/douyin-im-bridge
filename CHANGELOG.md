@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-30
+
+### Added
+- **Bilibili video forwarding to Douyin DM**: Automatically detects Bilibili video links (`bilibili.com/video/BV...`, `bilibili.com/video/av...`, `m.bilibili.com`, and `b23.tv` short links), downloads 720p MP4 with SSRF-safe public HTTPS redirect validation, caches locally, and uploads as a Douyin private video message via CDP (bypassing Playwright's 50 MiB file transfer cap). Supports `/dryrun` metadata verification.
+- **Bidirectional sticker & image forwarding (Douyin ↔ QQ)**:
+  - Inbound: Downloads and forwards Douyin sticker messages (`msgType=5`) to QQ when `adapters.qqOfficial.shareMediaAutoSend` is enabled.
+  - Outbound: Forwards QQ C2C image/sticker attachments (PNG/JPG/GIF/WebP up to 10 MiB) to Douyin private chats via CDP, with `/image <code>` confirmation for mixed text+image messages.
+
+### Changed
+- Simplified QQ forwarded message header to `来自 <friend> ：`.
+
+### Fixed
+- Safely map mismatched push `senderUid` values to the known peer UID inside verified 1-on-1 conversations so friend nicknames are preserved instead of falling back to raw numeric IDs.
+- Allow trusted Bilibili CDN `302` redirects to public HTTPS edge CDN nodes while blocking private/reserved IPs and non-HTTPS targets.
+
 ## [1.2.0] - 2026-12-29
 
 ### Added

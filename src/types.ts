@@ -46,11 +46,13 @@ export interface InboundEvent {
   text: string
   videoUrl?: string | null
   shareCard?: ShareCardInfo | null
+  messageType?: number
   rawContent?: string
   timestamp?: number
 }
 
 export interface OutboundRequest {
+  qqImageUrl?: string
   uid?: string
   conversationId?: string
   query?: string
@@ -67,6 +69,8 @@ export interface OutboundResult {
   conversationId: string
   serverMessageId: string | null
   dryRun?: boolean
+  mediaKind?: 'video' | 'image'
+  mediaTitle?: string
 }
 
 export interface SystemAlert {
@@ -92,6 +96,7 @@ export interface GatewayHealth {
 }
 
 export interface HistoryMessage {
+  msgType?: number
   msgId?: string
   senderUid: string
   content?: string

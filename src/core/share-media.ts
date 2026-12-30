@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { chromium, type Page, type Response as PlaywrightResponse } from 'playwright-core'
-import type { DownloadedShareMedia, DownloadedShareMediaFile, Logger, ShareCardInfo } from '../types.js'
+import type { DownloadedShareMedia, DownloadedShareMediaFile, FetchLike, Logger, ShareCardInfo } from '../types.js'
 
 const SHARE_PAGE_PREFIX = 'https://www.douyin.com/video/'
 const MAX_IMAGE_BYTES = 28 * 1024 * 1024
@@ -233,13 +233,15 @@ async function fetchLimited(
   maxBytes: number,
   timeoutMs: number,
   headers: Record<string, string>,
+  fetchImpl: FetchLike = fetch,
+  allowed = isAllowedDouyinMediaUrl,
 ): Promise<{ buffer: Buffer; contentType: string }> {
   let currentUrl = initialUrl
   for (let redirect = 0; redirect <= 4; redirect++) {
-    if (!isAllowedDouyinMediaUrl(currentUrl)) {
-      throw new Error('blocked non-Douyin media URL')
+    if (!allowed(currentUrl)) {
+      throw new Error('blocked media URL')
     }
-    const response = await fetch(currentUrl, {
+    const response = await fetchImpl(currentUrl, {
       method: 'GET',
       headers,
       redirect: 'manual',
@@ -284,6 +286,47 @@ async function fetchLimited(
     }
   }
   throw new Error('too many media redirects')
+}
+
+function isQqImageUrl(raw: string): boolean {
+  const u = new URL(raw)
+  return (
+    u.protocol === 'https:' &&
+    !u.port &&
+    !u.username &&
+    !u.password &&
+    /^(?:[a-z0-9-]+\.qpic\.cn|multimedia\.nt\.qq\.com(?:\.cn)?|(?:file|cdn)\.(?:qqbot|bot)\.qq\.com)$/.test(u.hostname)
+  )
+}
+
+export async function downloadQqImage(raw: string, fetchImpl: FetchLike = fetch) {
+  const url = raw.startsWith('//') ? `https:${raw}` : raw.replace(/^http:\/\//i, 'https://')
+  const { buffer } = await fetchLimited(url, 10 * 1024 * 1024, 15000, {}, fetchImpl, isQqImageUrl).catch(() => {
+    throw new Error('QQ 图片下载失败，请使用 10MB 以内的图片重新发送')
+  })
+  const type = sniffMediaType(buffer.subarray(0, 16))
+  if (!type || !['.jpg', '.png', '.gif', '.webp'].includes(type.ext)) throw new Error('不支持的图片格式')
+  return { buffer, mimeType: type.mime, name: `emoji-${crypto.randomUUID()}${type.ext}` }
+}
+
+export async function downloadSticker(content: string, fetchImpl: FetchLike = fetch) {
+  let data: Record<string, unknown> | null
+  try {
+    data = asRecord(JSON.parse(content))
+  } catch {
+    return null
+  }
+  const urls = [...allowedUrlsFromAddress(data?.url), ...allowedUrlsFromAddress(data?.light_url)]
+  for (const url of [...new Set(urls)].slice(0, 3)) {
+    try {
+      const { buffer } = await fetchLimited(url, MAX_IMAGE_BYTES, 10000, {}, fetchImpl)
+      const type = sniffMediaType(buffer.subarray(0, 16))
+      if (type?.kind === 'image' && type.ext !== '.heic') return { buffer, fileName: `sticker${type.ext}` }
+    } catch {
+      // Signed URLs can expire; try the next CDN without logging private URLs.
+    }
+  }
+  return null
 }
 
 export async function downloadCommentImage(

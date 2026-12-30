@@ -11,6 +11,7 @@ import { TelegramAdapter } from '../src/adapters/telegram.js'
 import { WebhookAdapter } from '../src/adapters/webhook.js'
 import { parseConfig } from '../src/config.js'
 import { MessageBus } from '../src/core/bus.js'
+import { downloadQqImage } from '../src/core/share-media.js'
 import { BridgeStore } from '../src/core/store.js'
 import type { FetchLike, GatewayLike, OutboundRequest } from '../src/types.js'
 
@@ -45,6 +46,105 @@ function makeEnv() {
 }
 
 describe('Bidirectional Adapters', () => {
+  it('routes QQ images by reply or focus, never falls back from invalid replies or repeats', async () => {
+    const { store, bus, gateway, baseCfg, sent } = makeEnv()
+    const adapter = new QqOfficialAdapter({
+      config: { ...baseCfg.adapters.qqOfficial, openid: 'me' },
+      rootConfig: baseCfg,
+      bus,
+      store,
+      gateway,
+      fetchImpl: async (u) =>
+        String(u).includes('getAppAccessToken')
+          ? Response.json({ access_token: 'mock', expires_in: 600 })
+          : Response.json({ id: 'ok' }),
+    })
+    const url = 'https://c2cpicdw.qpic.cn/test'
+    const evt = { id: 'a', author: { user_openid: 'me' }, attachments: [{ url, content_type: 'image/gif' }] }
+    try {
+      await adapter.handleC2CEvent(evt)
+      store.setKv('focus:qqOfficial:me', '200')
+      await adapter.handleC2CEvent({ ...evt, id: 'b' })
+      await adapter.handleC2CEvent({ ...evt, id: 'b' })
+      store.saveMessageLink('qqOfficial', 'previous', '201', '0:1:100:201')
+      await adapter.handleC2CEvent({ ...evt, id: 'c', message_reference: { message_id: 'previous' } })
+      await adapter.handleC2CEvent({ ...evt, id: 'd', message_reference: { message_id: 'unknown' } })
+      await adapter.handleC2CEvent({ ...evt, id: 'e', content: '/dryrun Alice' })
+      await adapter.handleC2CEvent({ ...evt, id: 'f', author: { user_openid: 'other' } })
+      expect(sent).toEqual([
+        expect.objectContaining({ uid: '200', qqImageUrl: url, source: 'qqOfficial' }),
+        expect.objectContaining({ uid: '201', conversationId: '0:1:100:201', qqImageUrl: url }),
+      ])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('handles QQ sticker markers and requires one-time confirmation for mixed captions', async () => {
+    const { store, bus, gateway, baseCfg, sent } = makeEnv()
+    const replies: string[] = []
+    const adapter = new QqOfficialAdapter({
+      config: { ...baseCfg.adapters.qqOfficial, openid: 'me' },
+      rootConfig: baseCfg,
+      bus,
+      store,
+      gateway,
+      log: () => {},
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('getAppAccessToken')) return Response.json({ access_token: 'mock', expires_in: 600 })
+        replies.push(JSON.parse(String(init?.body)).content)
+        return Response.json({ id: 'ok' })
+      },
+    })
+    const file = { url: 'https://c2cpicdw.qpic.cn/test', content_type: 'image/gif' }
+    const author = { user_openid: 'me' }
+    const evt = { author, attachments: [file] }
+    try {
+      store.setKv('focus:qqOfficial:me', '200')
+      await adapter.handleC2CEvent({ ...evt, id: '1', content: '\u200b[表情包]', attachments: [file, file] })
+      expect(sent).toHaveLength(1)
+      await adapter.handleC2CEvent({ ...evt, id: '2', content: '附加说明' })
+      expect(sent).toHaveLength(1)
+      const content = replies.at(-1)?.split('\n').at(-1)
+      expect(content).toMatch(/^\/image [0-9a-f]{8}$/)
+      await adapter.handleC2CEvent({ author, id: '3', content })
+      await adapter.handleC2CEvent({ author, id: '4', content })
+      expect(sent).toHaveLength(2)
+      expect(sent[1]).toMatchObject({ uid: '200', text: '', qqImageUrl: file.url })
+      await adapter.handleC2CEvent({ ...evt, id: '5', content: '说明' })
+      store.setKv('focus:qqOfficial:me', '201')
+      await adapter.handleC2CEvent({ author, id: '6', content: replies.at(-1)?.split('\n').at(-1) })
+      await adapter.handleC2CEvent({ ...evt, id: '7', attachments: [{}] })
+      expect(replies.at(-1)).toContain('图片地址')
+      await adapter.handleC2CEvent({ ...evt, id: '8', attachments: [file, { url: `${file.url}2` }] })
+      expect(replies.at(-1)).toContain('2 张图片')
+      expect(sent).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('checks QQ image bytes, limits and redirect hosts', async () => {
+    const url = 'https://multimedia.nt.qq.com.cn/download'
+    const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+    expect(await downloadQqImage(url, async () => new Response(gif))).toMatchObject({
+      mimeType: 'image/gif',
+      buffer: gif,
+    })
+    await expect(downloadQqImage(url, async () => new Response('not an image'))).rejects.toThrow()
+    await expect(
+      downloadQqImage(url, async () => new Response(gif, { headers: { 'content-length': '11000000' } })),
+    ).rejects.toThrow()
+    let requests = 0
+    await expect(
+      downloadQqImage(url, async () => {
+        requests++
+        return Response.redirect('https://example.org/private')
+      }),
+    ).rejects.toThrow()
+    expect(requests).toBe(1)
+  })
+
   it('WebhookAdapter handles HTTP REST + WebSocket with Bearer auth', async () => {
     const { store, bus, gateway, sent, baseCfg } = makeEnv()
     const adapter = new WebhookAdapter({
@@ -374,7 +474,7 @@ describe('Bidirectional Adapters', () => {
       config: {
         ...baseCfg.adapters.qqOfficial,
         enabled: true,
-        appId: '1906844936',
+        appId: '100000001',
         secret: 'fake-secret',
         openid: 'openid_1',
         wsEnabled: true,
@@ -414,6 +514,7 @@ describe('Bidirectional Adapters', () => {
       })
       expect(c2cPayloads[1]?.msg_id).toBe('q-ws-1')
       expect(c2cPayloads[1]?.msg_seq).toBe(2)
+      expect(c2cPayloads[1]?.content).toBe('来自 Alice ：\nhi back from douyin')
 
       // If passive reply fails/expires, it should fall back cleanly to proactive push (no msg_id)
       failPassiveOnce = true
@@ -427,9 +528,64 @@ describe('Bidirectional Adapters', () => {
       })
       expect(c2cPayloads[2]?.msg_id).toBe('q-ws-1')
       expect(c2cPayloads[3]?.msg_id).toBeUndefined()
+      expect(c2cPayloads[3]?.content).toBe('来自 Alice ：\nsecond message')
     } finally {
       await adapter.stop()
       await new Promise<void>((resolve) => wss.close(() => resolve()))
+      store.close()
+    }
+  })
+
+  it('forwards original stickers with reply mapping and falls back to text for unusable images', async () => {
+    const { store, bus, gateway, baseCfg } = makeEnv()
+    const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+    const messages: Record<string, unknown>[] = []
+    const uploads: Record<string, unknown>[] = []
+    const requests: string[] = []
+    const adapter = new QqOfficialAdapter({
+      config: { ...baseCfg.adapters.qqOfficial, openid: 'test', shareMediaAutoSend: true },
+      rootConfig: baseCfg,
+      bus,
+      store,
+      gateway,
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        requests.push(u)
+        if (u.includes('getAppAccessToken')) return Response.json({ access_token: 'test', expires_in: 600 })
+        if (u.endsWith('/bad')) return new Response('<html>')
+        if (u.endsWith('/gif')) return new Response(gif)
+        const body = JSON.parse(String(init?.body))
+        if (u.endsWith('/files')) {
+          uploads.push(body)
+          return Response.json({ file_info: 'sticker-info' })
+        }
+        messages.push(body)
+        return Response.json({ id: `m${messages.length}` })
+      },
+    })
+    const event = {
+      ownerUid: '100',
+      senderUid: '200',
+      senderName: 'Alice',
+      conversationId: '0:1:100:200',
+      msgId: 's',
+      messageType: 5,
+      text: '[表情]',
+    }
+    const bad = ['https://example.org/private', 'https://p.douyinpic.com/bad']
+    try {
+      await adapter.onInbound({
+        ...event,
+        rawContent: JSON.stringify({ url: { url_list: [...bad, 'https://p.douyinpic.com/gif'] } }),
+      })
+      expect(requests).not.toContain(bad[0])
+      expect(uploads).toEqual([expect.objectContaining({ file_type: 1, file_data: gif.toString('base64') })])
+      expect(messages[1]?.media).toEqual({ file_info: 'sticker-info' })
+      expect(store.lookupMessageLink('qqOfficial', 'm2')?.uid).toBe('200')
+      await adapter.onInbound({ ...event, rawContent: JSON.stringify({ url: { url_list: bad } }) })
+      expect(messages).toHaveLength(3)
+      expect(messages[2]?.content).toBe('来自 Alice ：\n[表情]')
+    } finally {
       store.close()
     }
   })
@@ -465,7 +621,7 @@ describe('Bidirectional Adapters', () => {
       config: {
         ...baseCfg.adapters.qqOfficial,
         enabled: true,
-        appId: '1906844936',
+        appId: '100000001',
         secret: 'fake-secret',
         openid: 'openid_1',
         wsEnabled: false,

@@ -231,7 +231,7 @@ export class CommandEngine {
       '📖 douyin-im-bridge 指令列表（支持 / 或 ! 前缀）：',
       '',
       '【收发与会话】',
-      '• /to <好友> <内容>  向指定好友发送私信（支持别名/UID/昵称）',
+      '• /to <好友> <内容>  向指定好友发送私信（支持别名/UID/昵称；B站视频链接会自动下载并以视频发送）',
       '• /chat <好友>       锁定默认聊天对象，后续直接发纯文本即发送',
       '• /unfocus           取消默认锁定对象',
       '• /history [好友] [条数]  查看最近聊天记录（默认 5 条，最多 20 条）',
@@ -344,6 +344,9 @@ export class CommandEngine {
       text: body,
       source: this.adapterName,
     })
+    if (res.mediaKind === 'video') {
+      return `✅ 已发送视频给 ${this.#label(res.uid || peer.uid)}${res.mediaTitle ? `：${res.mediaTitle}` : ''}`
+    }
     return `✅ 已发送给 ${this.#label(res.uid || peer.uid)} (msgId: ${res.serverMessageId})`
   }
 
@@ -460,7 +463,11 @@ export class CommandEngine {
       dryRun: true,
       source: `${this.adapterName}:dryrun`,
     })
-    return `🧪 演练校验通过（未输入、未发送）：目标 ${this.#label(res.uid || peer.uid)} (${peer.conversationId})`
+    const mediaNote =
+      res.mediaKind === 'video'
+        ? `\n🎬 B 站视频：${res.mediaTitle || '（元数据校验通过，正式发送时将下载并上传视频）'}`
+        : ''
+    return `🧪 演练校验通过（未输入、未发送）：目标 ${this.#label(res.uid || peer.uid)} (${peer.conversationId})${mediaNote}`
   }
 
   async #cmdSpark(rest: string, now: number): Promise<string> {
