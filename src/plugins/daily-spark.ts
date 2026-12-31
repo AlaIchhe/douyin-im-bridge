@@ -9,16 +9,24 @@ function parseHHMM(str: string): number {
   return (h * 60 + m) * 60 * 1000
 }
 
+export function normalizeEpochMs(value: unknown): number | null {
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return n < 1e11 ? n * 1000 : n
+}
+
 export function formatLocalDay(ms: number, tzOffsetHours = 8): string {
-  return new Date(ms + tzOffsetHours * 3600 * 1000).toISOString().slice(0, 10)
+  const n = Number(ms)
+  return new Date(n + tzOffsetHours * 3600 * 1000).toISOString().slice(0, 10)
 }
 
 export function formatLocalDateTime(ms: number, tzOffsetHours = 8): string {
+  const n = Number(ms)
   const sign = tzOffsetHours >= 0 ? '+' : '-'
   const abs = Math.abs(tzOffsetHours)
   const hh = String(Math.floor(abs)).padStart(2, '0')
   const mm = String(Math.round((abs % 1) * 60)).padStart(2, '0')
-  return `${new Date(ms + tzOffsetHours * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19)} ${sign}${hh}:${mm}`
+  return `${new Date(n + tzOffsetHours * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19)} ${sign}${hh}:${mm}`
 }
 
 export function dayStartEpochMs(dayStr: string, tzOffsetHours = 8): number {
@@ -167,8 +175,8 @@ export class DailySparkPlugin extends BasePlugin<Partial<DailySparkPluginConfig>
         try {
           const history = await this.gateway.getChatHistory({ uid }, 50)
           const todayMsgs = (history || []).filter((m) => {
-            const ts = m.createTime < 1e11 ? m.createTime * 1000 : m.createTime
-            return formatLocalDay(ts, this.tzOffsetHours) === sched.day
+            const ts = normalizeEpochMs(m.createTime)
+            return ts !== null && formatLocalDay(ts, this.tzOffsetHours) === sched.day
           })
           if (todayMsgs.length >= 50) {
             results.push({ uid, status: 'skipped', reason: 'history_overflow' })

@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-31
+
+### Fixed
+- Normalized string and malformed `createTime` timestamps returned by `@alemonjs/douyin/sdk` across `DailySparkPlugin`, `/history`, and `DouyinGateway` (`normalizeEpochMs`), fixing `Invalid time value` errors that prevented daily spark scheduling from firing.
+- Recognized `aweType=0` photo and live-photo share cards (`awemeType=68` / `cover_url` / `content_thumb`) in `parseShareCardMetadata` even when real-time Frontier pushes omit or fall back `messageType`.
+- Added 5-second timeouts to `page.evaluate`, `context.cookies`, and `page.close` in `resolveShareMedia` so stalled Douyin pages cannot leak Chromium tabs or block subsequent downloads.
+
 ## [1.3.0] - 2026-12-30
 
 ### Added

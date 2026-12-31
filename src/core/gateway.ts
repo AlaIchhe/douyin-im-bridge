@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DouyinHttp, displayText, ImClient } from '@alemonjs/douyin/sdk'
 import type { BridgeConfig } from '../config.js'
+import { normalizeEpochMs } from '../plugins/daily-spark.js'
 import type {
   DownloadedShareMedia,
   FetchLike,
@@ -180,7 +181,7 @@ export class DouyinGateway implements GatewayLike {
       shareCard,
       messageType: msgType,
       rawContent: contentStr,
-      timestamp: raw.createTime ? (raw.createTime < 1e11 ? raw.createTime * 1000 : raw.createTime) : Date.now(),
+      timestamp: normalizeEpochMs(raw.createTime) ?? Date.now(),
     }
   }
 
@@ -361,7 +362,11 @@ export class DouyinGateway implements GatewayLike {
     const peer =
       typeof targetQuery === 'string' ? this.resolveTarget({ query: targetQuery }) : this.resolveTarget(targetQuery)
     if (!peer?.address) throw new Error('peer address not found')
-    return (await this.client.getChatHistory({ ...peer.address, count })) as unknown as HistoryMessage[]
+    const hist = (await this.client.getChatHistory({ ...peer.address, count })) as unknown as HistoryMessage[]
+    return hist.map((m) => ({
+      ...m,
+      createTime: normalizeEpochMs(m.createTime) ?? 0,
+    }))
   }
 
   async #handleOutbound(req: OutboundRequest): Promise<OutboundResult> {

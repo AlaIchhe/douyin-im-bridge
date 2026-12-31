@@ -3,6 +3,7 @@ import {
   formatLocalDateTime,
   formatLocalDay,
   getSparkRuntimeState,
+  normalizeEpochMs,
   pickRandomRunAt,
   saveSparkFriends,
   setSparkEnabled,
@@ -71,7 +72,7 @@ function splitFirstToken(str: string): [string, string] {
 }
 
 function formatHistoryMessage(m: HistoryMessage, ownerUid: string, peerLabel: string, tzOffsetHours: number): string {
-  const ts = m.createTime ? (m.createTime < 1e11 ? m.createTime * 1000 : m.createTime) : 0
+  const ts = normalizeEpochMs(m.createTime) ?? 0
   const timeStr = ts ? formatLocalDateTime(ts, tzOffsetHours).slice(5, 16) : '--:--'
   const who = String(m.senderUid) === String(ownerUid) ? '我' : peerLabel
   let text = String(m.content || '')
@@ -400,7 +401,9 @@ export class CommandEngine {
       return `📜 与 ${this.#label(peer.uid)} 暂无历史消息。`
     }
     const label = this.#label(peer.uid)
-    const sorted = [...hist].sort((a, b) => (a.createTime || 0) - (b.createTime || 0)).slice(-count)
+    const sorted = [...hist]
+      .sort((a, b) => (normalizeEpochMs(a.createTime) ?? 0) - (normalizeEpochMs(b.createTime) ?? 0))
+      .slice(-count)
     const lines = sorted.map((m) => formatHistoryMessage(m, this.gateway.ownerUid, label, this.tzOffsetHours))
     return `📜 与 ${label} 的最近 ${lines.length} 条记录：\n${lines.join('\n')}`
   }

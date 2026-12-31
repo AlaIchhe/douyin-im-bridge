@@ -72,6 +72,25 @@ describe('Douyin share-card parsing', () => {
     expect(parseShareCardMetadata('{"aweType":800,"content_title":"no id"}', 8)).toBeNull()
     expect(parseShareCardMetadata('not json', 8)).toBeNull()
   })
+
+  it('recognizes aweType=0 photo/live-photo share cards even when push messageType falls back to 7 or NaN', () => {
+    const payload = JSON.stringify({
+      aweType: 0,
+      awemeType: 68,
+      itemId: '7712345678901234567',
+      content_title: '图文分享标题',
+      cover_url: { uri: 'cover', url_list: ['https://p3-pc-sign.douyinpic.com/cover.jpeg'] },
+    })
+    expect(parseShareCardMetadata(payload, 7)).toMatchObject({
+      itemId: '7712345678901234567',
+      link: 'https://www.douyin.com/video/7712345678901234567',
+      title: '图文分享标题',
+    })
+    expect(parseShareCardMetadata(payload, Number.NaN)).toMatchObject({
+      itemId: '7712345678901234567',
+    })
+    expect(parseShareCardMetadata(JSON.stringify({ aweType: 0, text: 'hello' }), 7)).toBeNull()
+  })
 })
 
 describe('Douyin media URL validation', () => {

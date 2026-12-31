@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { MessageBus } from '../src/core/bus.js'
 import { BridgeStore } from '../src/core/store.js'
 import { AuthAlertPlugin } from '../src/plugins/auth-alert.js'
-import { DailySparkPlugin, dayStartEpochMs } from '../src/plugins/daily-spark.js'
+import { DailySparkPlugin, dayStartEpochMs, normalizeEpochMs } from '../src/plugins/daily-spark.js'
 import type { GatewayLike, HistoryMessage, OutboundRequest, SystemAlert } from '../src/types.js'
 
 describe('Plugins', () => {
@@ -83,6 +83,85 @@ describe('Plugins', () => {
     const again = await plugin.tick(s1.runAt + 60000)
     expect(again.ran).toBe(false)
     expect(sent).toHaveLength(1)
+
+    store.close()
+  })
+
+  it('DailySparkPlugin handles string and malformed createTime values from SDK history without Invalid time value', async () => {
+    expect(normalizeEpochMs('1768970039191')).toBe(1768970039191)
+    expect(normalizeEpochMs('1768970039')).toBe(1768970039000)
+    expect(normalizeEpochMs('bad')).toBeNull()
+    expect(normalizeEpochMs(undefined)).toBeNull()
+
+    const store = new BridgeStore(':memory:')
+    const bus = new MessageBus({ store, sendMinIntervalMs: 0, sleep: async () => {} })
+    const sent: OutboundRequest[] = []
+    bus.setOutboundHandler(async (req) => {
+      sent.push(req)
+      return {
+        ok: true,
+        uid: req.uid || '201',
+        nickname: req.uid || '201',
+        conversationId: '0:1:100:201',
+        serverMessageId: `m-${sent.length}`,
+      }
+    })
+
+    const dayStr = '2026-12-30'
+    const baseMs = dayStartEpochMs(dayStr, 8)
+    const historyByUid: Record<string, HistoryMessage[]> = {
+      '201': [
+        { senderUid: '201', createTime: String(baseMs - 86400 * 1000) as unknown as number },
+        { senderUid: '201', createTime: 'not-a-timestamp' as unknown as number },
+      ],
+      '202': [{ senderUid: '100', createTime: String(baseMs + 3600 * 1000) as unknown as number }],
+    }
+
+    const gateway: GatewayLike = {
+      ownerUid: '100',
+      listFriends: () => [],
+      getHealth: async () => ({
+        ownerUid: '100',
+        sdkConnected: true,
+        friendsCount: 2,
+        queueDepth: 0,
+        cdp: { reachable: true, loggedIn: true },
+      }),
+      getChatHistory: async (target) => {
+        const uid = typeof target === 'string' ? target : target.uid || ''
+        return historyByUid[uid] || []
+      },
+    }
+
+    const plugin = new DailySparkPlugin({
+      config: {
+        enabled: true,
+        windowStart: '00:05',
+        windowEnd: '23:45',
+        friends: [
+          { uid: '201', message: '🔥' },
+          { uid: '202', message: '🔥' },
+        ],
+      },
+      rootConfig: { timezoneOffsetHours: 8 },
+      bus,
+      store,
+      gateway,
+      sleep: async () => {},
+      jitterFn: () => 0,
+      log: () => {},
+    })
+
+    const sched = plugin.ensureTodaySchedule(baseMs + 60 * 1000)
+    const res = await plugin.tick(sched.runAt)
+    expect(res.ran).toBe(true)
+    expect(res.sentCount).toBe(1)
+    expect(res.results).toEqual([
+      { uid: '201', status: 'ok', serverMessageId: 'm-1' },
+      { uid: '202', status: 'skipped', reason: 'already_sent_today' },
+    ])
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.uid).toBe('201')
 
     store.close()
   })

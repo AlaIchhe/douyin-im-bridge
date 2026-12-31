@@ -95,7 +95,11 @@ export function parseShareCardMetadata(content: string, messageType: number, fal
   const aweType = Number(value.aweType ?? value.awe_type ?? 0)
   const dynamicVideo =
     aweType === 11054 && (messageType === 110 || asRecord(value.im_dynamic_patch)?.card_key === 'msg_video')
-  const isShare = messageType === 8 || messageType === 77 || aweType === 800 || dynamicVideo
+  const hasSharePayload =
+    (value.itemId !== undefined || value.item_id !== undefined) &&
+    (value.awemeType !== undefined ||
+      Boolean(asRecord(value.cover_url) || asRecord(value.cover_url_v2) || asRecord(value.content_thumb)))
+  const isShare = messageType === 8 || messageType === 77 || aweType === 800 || dynamicVideo || hasSharePayload
   if (!isShare) return null
 
   // Prefer a regex match on the raw JSON to avoid precision loss for 19-digit ids
@@ -450,15 +454,23 @@ async function resolveShareMediaInner({
       for (let i = 0; i < 60 && !captured.detail; i++) {
         await page.waitForTimeout(200)
       }
-      browserUserAgent = await page.evaluate(() => navigator.userAgent).catch(() => '')
-      const cookies = await context.cookies([
-        'https://www.douyin.com',
-        'https://imapi.snssdk.com',
-        'https://frontier-im.douyin.com',
-      ])
+      const withTimeout = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        Promise.race([p, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]).catch(() => fallback)
+      browserUserAgent = await withTimeout(
+        page.evaluate(() => navigator.userAgent),
+        5_000,
+        '',
+      )
+      const cookies = await withTimeout(
+        context.cookies(['https://www.douyin.com', 'https://imapi.snssdk.com', 'https://frontier-im.douyin.com']),
+        5_000,
+        [],
+      )
       cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
     } finally {
-      if (page) await page.close().catch(() => {})
+      if (page) {
+        await Promise.race([page.close(), new Promise<void>((resolve) => setTimeout(resolve, 5_000))]).catch(() => {})
+      }
     }
 
     const detail = captured.detail
