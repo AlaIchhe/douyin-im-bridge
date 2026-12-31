@@ -45,6 +45,7 @@ export const BridgeConfigSchema = z.object({
           token: z.string().default(''),
           webhookUrl: z.string().default(''),
           webhookSecret: z.string().default(''),
+          shareMediaAutoSend: z.boolean().default(false),
         })
         .default(() => ({
           enabled: false,
@@ -53,6 +54,7 @@ export const BridgeConfigSchema = z.object({
           token: '',
           webhookUrl: '',
           webhookSecret: '',
+          shareMediaAutoSend: false,
         })),
       telegram: z
         .object({
@@ -63,6 +65,7 @@ export const BridgeConfigSchema = z.object({
           useTopics: z.boolean().default(false),
           allowedUserIds: z.array(z.union([z.string(), z.number()]).transform(String)).default([]),
           pollIntervalMs: z.number().int().min(200).default(1500),
+          shareMediaAutoSend: z.boolean().default(false),
         })
         .default(() => ({
           enabled: false,
@@ -72,6 +75,7 @@ export const BridgeConfigSchema = z.object({
           useTopics: false,
           allowedUserIds: [],
           pollIntervalMs: 1500,
+          shareMediaAutoSend: false,
         })),
       onebot11: z
         .object({
@@ -84,6 +88,7 @@ export const BridgeConfigSchema = z.object({
           allowedUserIds: z.array(z.union([z.string(), z.number()]).transform(String)).default([]),
           serverHost: z.string().default('127.0.0.1'),
           serverPort: z.number().int().min(0).max(65535).default(18081),
+          shareMediaAutoSend: z.boolean().default(false),
         })
         .default(() => ({
           enabled: false,
@@ -95,6 +100,7 @@ export const BridgeConfigSchema = z.object({
           allowedUserIds: [],
           serverHost: '127.0.0.1',
           serverPort: 18081,
+          shareMediaAutoSend: false,
         })),
       discord: z
         .object({
@@ -104,6 +110,7 @@ export const BridgeConfigSchema = z.object({
           gatewayUrl: z.string().optional(),
           useThreads: z.boolean().default(true),
           allowedUserIds: z.array(z.union([z.string(), z.number()]).transform(String)).default([]),
+          shareMediaAutoSend: z.boolean().default(false),
         })
         .default(() => ({
           enabled: false,
@@ -111,6 +118,7 @@ export const BridgeConfigSchema = z.object({
           channelId: '',
           useThreads: true,
           allowedUserIds: [],
+          shareMediaAutoSend: false,
         })),
       feishu: z
         .object({
@@ -123,6 +131,7 @@ export const BridgeConfigSchema = z.object({
           callbackHost: z.string().default('127.0.0.1'),
           callbackPort: z.number().int().min(0).max(65535).default(18082),
           allowedOpenIds: z.array(z.string()).default([]),
+          shareMediaAutoSend: z.boolean().default(false),
         })
         .default(() => ({
           enabled: false,
@@ -134,6 +143,7 @@ export const BridgeConfigSchema = z.object({
           callbackHost: '127.0.0.1',
           callbackPort: 18082,
           allowedOpenIds: [],
+          shareMediaAutoSend: false,
         })),
       qqOfficial: z
         .object({
@@ -172,6 +182,7 @@ export const BridgeConfigSchema = z.object({
         token: '',
         webhookUrl: '',
         webhookSecret: '',
+        shareMediaAutoSend: false,
       },
       telegram: {
         enabled: false,
@@ -181,6 +192,7 @@ export const BridgeConfigSchema = z.object({
         useTopics: false,
         allowedUserIds: [],
         pollIntervalMs: 1500,
+        shareMediaAutoSend: false,
       },
       onebot11: {
         enabled: false,
@@ -192,6 +204,7 @@ export const BridgeConfigSchema = z.object({
         allowedUserIds: [],
         serverHost: '127.0.0.1',
         serverPort: 18081,
+        shareMediaAutoSend: false,
       },
       discord: {
         enabled: false,
@@ -199,6 +212,7 @@ export const BridgeConfigSchema = z.object({
         channelId: '',
         useThreads: true,
         allowedUserIds: [],
+        shareMediaAutoSend: false,
       },
       feishu: {
         enabled: false,
@@ -210,6 +224,7 @@ export const BridgeConfigSchema = z.object({
         callbackHost: '127.0.0.1',
         callbackPort: 18082,
         allowedOpenIds: [],
+        shareMediaAutoSend: false,
       },
       qqOfficial: {
         enabled: false,

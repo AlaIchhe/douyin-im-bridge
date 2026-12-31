@@ -18,7 +18,7 @@ import type {
 import { downloadBilibiliVideo, fetchBilibiliVideoInfo, resolveBilibiliVideoLink } from './bilibili-media.js'
 import type { MessageBus } from './bus.js'
 import { formatDynamicCard } from './dynamic-card.js'
-import { downloadQqImage, parseShareCardMetadata, resolveShareMedia } from './share-media.js'
+import { downloadQqImage, downloadQqVideo, parseShareCardMetadata, resolveShareMedia } from './share-media.js'
 import type { BridgeStore } from './store.js'
 import { type CdpInspectResult, inspectCdpSession, sendMediaViaWebCdp, sendViaWebCdp } from './web-driver.js'
 
@@ -376,8 +376,77 @@ export class DouyinGateway implements GatewayLike {
     }
     const text = String(req.text || '').trim()
     const dy = this.config.douyin
+    if (req.media) {
+      if (req.conversationId && req.conversationId !== peer.conversationId) {
+        throw new Error('invalid media destination')
+      }
+      if (req.media.kind === 'image') {
+        if (!req.media.buffer || !req.media.mimeType || !req.media.fileName) {
+          throw new Error('invalid outbound image payload')
+        }
+        const result = await this.sendMediaFn({
+          cdpUrl: dy.cdpUrl,
+          pageUrlPrefix: dy.pageUrlPrefix,
+          address: peer.address,
+          uid: peer.uid,
+          owner: this.ownerUid,
+          image: {
+            buffer: req.media.buffer,
+            mimeType: req.media.mimeType,
+            name: req.media.fileName,
+          },
+          client: this.client,
+          dryRun: Boolean(req.dryRun),
+          verifyDelivery: true,
+          allowScrollSearch: dy.allowScrollSearch,
+        })
+        return {
+          ok: true,
+          uid: peer.uid,
+          nickname: peer.nickname,
+          conversationId: peer.conversationId,
+          serverMessageId: result.serverMessageId || null,
+          dryRun: Boolean(result.dryRun),
+          mediaKind: 'image',
+        }
+      }
+      const videoPath = req.media.filePath
+      if (!videoPath) throw new Error('invalid outbound video path')
+      try {
+        const result = await this.sendMediaFn({
+          cdpUrl: dy.cdpUrl,
+          pageUrlPrefix: dy.pageUrlPrefix,
+          address: peer.address,
+          uid: peer.uid,
+          owner: this.ownerUid,
+          mediaPath: videoPath,
+          client: this.client,
+          dryRun: Boolean(req.dryRun),
+          verifyDelivery: req.verifyDelivery ?? dy.verifyDelivery,
+          allowScrollSearch: dy.allowScrollSearch,
+        })
+        return {
+          ok: true,
+          uid: peer.uid,
+          nickname: peer.nickname,
+          conversationId: peer.conversationId,
+          serverMessageId: result.serverMessageId || null,
+          dryRun: Boolean(result.dryRun),
+          mediaKind: 'video',
+        }
+      } finally {
+        if (req.media.cleanup) {
+          fs.rmSync(videoPath, { force: true })
+        }
+      }
+    }
     if (req.qqImageUrl) {
-      if (text || req.source !== 'qqOfficial' || (req.conversationId && req.conversationId !== peer.conversationId)) {
+      if (
+        text ||
+        req.qqVideoUrl ||
+        req.source !== 'qqOfficial' ||
+        (req.conversationId && req.conversationId !== peer.conversationId)
+      ) {
         throw new Error('invalid QQ image request')
       }
       const image = await downloadQqImage(req.qqImageUrl, this.fetchImpl)
@@ -401,6 +470,42 @@ export class DouyinGateway implements GatewayLike {
         serverMessageId: result.serverMessageId || null,
         dryRun: Boolean(result.dryRun),
         mediaKind: 'image',
+      }
+    }
+    if (req.qqVideoUrl) {
+      if (text || req.source !== 'qqOfficial' || (req.conversationId && req.conversationId !== peer.conversationId)) {
+        throw new Error('invalid QQ video request')
+      }
+      const video = await downloadQqVideo(
+        req.qqVideoUrl,
+        path.join(this.config.dataDir || './data', 'qq-media'),
+        this.fetchImpl,
+        this.log,
+      )
+      try {
+        const result = await this.sendMediaFn({
+          cdpUrl: dy.cdpUrl,
+          pageUrlPrefix: dy.pageUrlPrefix,
+          address: peer.address,
+          uid: peer.uid,
+          owner: this.ownerUid,
+          mediaPath: video.path,
+          client: this.client,
+          dryRun: Boolean(req.dryRun),
+          verifyDelivery: true,
+          allowScrollSearch: dy.allowScrollSearch,
+        })
+        return {
+          ok: true,
+          uid: peer.uid,
+          nickname: peer.nickname,
+          conversationId: peer.conversationId,
+          serverMessageId: result.serverMessageId || null,
+          dryRun: Boolean(result.dryRun),
+          mediaKind: 'video',
+        }
+      } finally {
+        fs.rmSync(video.path, { force: true })
       }
     }
     if (!text) throw new Error('empty outbound message')

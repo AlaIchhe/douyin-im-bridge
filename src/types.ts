@@ -51,8 +51,22 @@ export interface InboundEvent {
   timestamp?: number
 }
 
+export interface OutboundMedia {
+  kind: 'image' | 'video'
+  /** Validated image bytes (for kind === 'image') */
+  buffer?: Buffer
+  mimeType?: string
+  fileName?: string
+  /** Local temporary or cached MP4 path (for kind === 'video') */
+  filePath?: string
+  /** Remove filePath in finally after upload completes */
+  cleanup?: boolean
+}
+
 export interface OutboundRequest {
   qqImageUrl?: string
+  qqVideoUrl?: string
+  media?: OutboundMedia
   uid?: string
   conversationId?: string
   query?: string

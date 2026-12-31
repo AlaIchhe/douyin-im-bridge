@@ -54,7 +54,7 @@ const FATAL_SESSION_CLOSE_CODES = new Set([4004, 4006, 4007, 4009])
 export interface QqC2CEvent {
   id?: string
   author?: { id?: string; user_openid?: string }
-  attachments?: { url?: string; content_type?: string }[]
+  attachments?: { url?: string; content_type?: string; filename?: string }[]
   content?: string
   message_reference?: { message_id?: string }
 }
@@ -101,7 +101,8 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
   private chunkedMediaApi: ChunkedMediaApi | null = null
   private readonly msgSeqMap = new Map<string, number>()
   private readonly lastInboundByOpenid = new Map<string, PassiveReplySlot>()
-  private pendingImage?: {
+  private pendingMedia?: {
+    kind: 'image' | 'video'
     code: string
     uid: string
     conversationId?: string
@@ -566,7 +567,7 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
           body.t === 'C2C_MESSAGE_CREATE' &&
           body.d &&
           !body.d.attachments?.length &&
-          !/^\/image\b/i.test(String(body.d.content || '').trim())
+          !/^\/(?:image|video)\b/i.test(String(body.d.content || '').trim())
         ) {
           this.handleC2CEvent(body.d).catch((err: unknown) => {
             this.log(`[adapter:qqOfficial] c2c error: ${err instanceof Error ? err.message : String(err)}`)
@@ -622,6 +623,38 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
     await this.sendC2C(sender, reply, id)
   }
 
+  async #sendVideo(sender: string, id: string, uid: string, url: string, conversationId?: string): Promise<void> {
+    await this.sendC2C(sender, '🎬 收到 QQ 视频，正在下载并上传，请稍候…', id).catch(() => {})
+    let reply: string
+    try {
+      const result = await this.bus.enqueueOutbound({
+        uid,
+        conversationId,
+        text: '',
+        qqVideoUrl: url,
+        source: this.name,
+      })
+      reply = result.ok ? `✅ 已发送视频给 ${result.nickname}` : '视频发送未确认，请查看抖音记录。'
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : ''
+      const stage = reason.startsWith('QQ 视频下载失败')
+        ? 'download'
+        : reason === '不支持的视频格式' || reason === 'only MP4 videos are supported'
+          ? 'format'
+          : reason.includes('draft')
+            ? 'draft'
+            : 'delivery'
+      this.log(`[adapter:qqOfficial] video failed stage=${stage}`)
+      reply =
+        stage === 'download' || stage === 'format'
+          ? '未发送：无法下载或识别视频，请发送 500MB 以内的 MP4 视频。'
+          : stage === 'draft'
+            ? '未发送：抖音输入框有草稿，请先处理草稿。'
+            : '视频发送未确认，请先查看抖音记录，避免重复发送。'
+    }
+    await this.sendC2C(sender, reply, id)
+  }
+
   async handleC2CEvent(evt: QqC2CEvent): Promise<void> {
     const sender = evt.author?.user_openid || evt.author?.id || ''
     if (this.config.openid && sender !== this.config.openid) return
@@ -629,59 +662,105 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
       this.#recordInboundSlot(sender, evt.id)
     }
     const text = String(evt.content || '').trim()
-    if (!evt.attachments?.length && /^\/image\b/i.test(text)) {
+    if (!evt.attachments?.length && /^\/(?:image|video)\b/i.test(text)) {
       if (!sender || !this.config.openid || !evt.id) return
-      const pending = this.pendingImage
+      const pending = this.pendingMedia
+      const expectedCmd = pending ? `/${pending.kind} ${pending.code}` : ''
       if (
         !pending ||
         pending.expires <= Date.now() ||
-        text !== `/image ${pending.code}` ||
+        text !== expectedCmd ||
         pending.focus !== this.commands.getFocusedUid(sender)
       ) {
         await this.sendC2C(sender, '未发送：确认码无效、已过期或锁定对象已变更。', evt.id)
         return
       }
-      this.pendingImage = undefined
-      await this.#sendImage(sender, evt.id, pending.uid, pending.url, pending.conversationId)
+      this.pendingMedia = undefined
+      if (pending.kind === 'video') {
+        await this.#sendVideo(sender, evt.id, pending.uid, pending.url, pending.conversationId)
+      } else {
+        await this.#sendImage(sender, evt.id, pending.uid, pending.url, pending.conversationId)
+      }
       return
     }
     if (evt.attachments?.length) {
       if (!sender || !this.config.openid || !evt.id) return
       if (!this.store.markSeen(`qqOfficial:image:${evt.id}`, 'qq-image')) return
-      this.pendingImage = undefined
-      const files = evt.attachments.filter(
-        (f) => !f.content_type || /^(image(?:\/|$)|application\/octet-stream)/i.test(f.content_type),
+      this.pendingMedia = undefined
+      const isVideoAtt = (f: { content_type?: string; filename?: string }) => {
+        const ct = String(f.content_type || '').trim()
+        const name = String(f.filename || '').trim()
+        return (
+          /^video(?:\/|$)/i.test(ct) ||
+          ((!ct || /^application\/octet-stream/i.test(ct)) && /\.(?:mp4|mov|m4v)$/i.test(name))
+        )
+      }
+      const videoFiles = evt.attachments.filter(isVideoAtt)
+      const imageFiles = evt.attachments.filter(
+        (f) =>
+          !isVideoAtt(f) && (!f.content_type || /^(image(?:\/|$)|application\/octet-stream)/i.test(f.content_type)),
       )
-      const urls = [...new Set(files.map((f) => f.url?.trim()).filter((u): u is string => !!u))]
+      const videoUrls = [...new Set(videoFiles.map((f) => f.url?.trim()).filter((u): u is string => !!u))]
+      const imageUrls = [...new Set(imageFiles.map((f) => f.url?.trim()).filter((u): u is string => !!u))]
       const caption = text.replace(/[\u200b\ufeff\u200e\u200f]/g, '').trim()
-      const mixed = !!caption && !/^\[(图片|表情|动画表情|表情包|动态表情|GIF|动图|QQ表情)\]$/i.test(caption)
-      this.log(`[adapter:qqOfficial] image attachments=${evt.attachments.length} urls=${urls.length} mixed=${mixed}`)
+      const types = evt.attachments.map((f) => String(f.content_type || 'none').slice(0, 32))
+      const isVideo = videoFiles.length > 0 && imageFiles.length === 0
+      const kind: 'image' | 'video' = isVideo ? 'video' : 'image'
+      const files = isVideo ? videoFiles : imageFiles
+      const urls = isVideo ? videoUrls : imageUrls
+      const mixed =
+        !!caption &&
+        !(isVideo
+          ? /^\[(视频|短视频)\]$/i.test(caption)
+          : /^\[(图片|表情|动画表情|表情包|动态表情|GIF|动图|QQ表情)\]$/i.test(caption))
+      this.log(
+        `[adapter:qqOfficial] media kind=${kind} attachments=${evt.attachments.length} types=${types.join(',')} urls=${urls.length} mixed=${mixed}`,
+      )
+      if (videoFiles.length > 0 && imageFiles.length > 0) {
+        await this.sendC2C(sender, '未发送：请将图片和视频分开发送。', evt.id)
+        return
+      }
       const url = urls[0]
       if (!url || urls.length !== 1 || files.some((f) => !f.url?.trim())) {
         await this.sendC2C(
           sender,
-          urls.length > 1
-            ? `未发送：QQ 返回了 ${urls.length} 张图片，请只选一张。`
-            : '未发送：QQ 未提供可用的图片地址，请将表情保存为图片后发送。',
+          isVideo
+            ? urls.length > 1
+              ? `未发送：QQ 返回了 ${urls.length} 个视频，请只选一个。`
+              : '未发送：QQ 未提供可用的视频地址（QQ 官方机器人可能未对该视频下发下载链接）。'
+            : urls.length > 1
+              ? `未发送：QQ 返回了 ${urls.length} 张图片，请只选一张。`
+              : '未发送：QQ 未提供可用的图片地址，请将表情保存为图片后发送。',
           evt.id,
         )
         return
       }
       if (caption.startsWith('/')) {
-        await this.sendC2C(sender, '未发送：请将指令和图片分开发送。', evt.id)
+        await this.sendC2C(
+          sender,
+          isVideo ? '未发送：请将指令和视频分开发送。' : '未发送：请将指令和图片分开发送。',
+          evt.id,
+        )
         return
       }
       const ref = evt.message_reference?.message_id
       const link = ref ? this.store.lookupMessageLink(this.name, ref) : null
       const uid = evt.message_reference ? link?.uid : this.commands.getFocusedUid(sender)
       if (!uid) {
-        await this.sendC2C(sender, '未找到对应好友，请先 /chat <好友>，再单独发送表情。', evt.id)
+        await this.sendC2C(
+          sender,
+          isVideo
+            ? '未找到对应好友，请先 /chat <好友>，再单独发送视频。'
+            : '未找到对应好友，请先 /chat <好友>，再单独发送表情。',
+          evt.id,
+        )
         return
       }
       if (mixed || files.length !== evt.attachments.length) {
         const code = crypto.randomUUID().slice(0, 8)
         const label = this.gateway.formatPeerLabel?.(uid) || uid
-        this.pendingImage = {
+        this.pendingMedia = {
+          kind,
           code,
           uid,
           url,
@@ -691,12 +770,16 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
         }
         await this.sendC2C(
           sender,
-          `QQ 附带了文字或其他内容，尚未发送。仅发送图片给 ${label}？请在 2 分钟内回复：\n/image ${code}`,
+          `QQ 附带了文字或其他内容，尚未发送。仅发送${isVideo ? '视频' : '图片'}给 ${label}？请在 2 分钟内回复：\n/${kind} ${code}`,
           evt.id,
         )
         return
       }
-      await this.#sendImage(sender, evt.id, uid, url, link?.conversationId)
+      if (isVideo) {
+        await this.#sendVideo(sender, evt.id, uid, url, link?.conversationId)
+      } else {
+        await this.#sendImage(sender, evt.id, uid, url, link?.conversationId)
+      }
       return
     }
     if (!text) return

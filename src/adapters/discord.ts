@@ -1,19 +1,47 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import WebSocket from 'ws'
 import type { DiscordAdapterConfig } from '../config.js'
-import type { FetchLike, InboundEvent, SystemAlert } from '../types.js'
-import { BaseAdapter, type BaseAdapterOptions } from './base.js'
+import { downloadExternalImage, downloadExternalVideo } from '../core/share-media.js'
+import type { FetchLike, InboundEvent, OutboundMedia, SystemAlert } from '../types.js'
+import { BaseAdapter, type BaseAdapterOptions, formatOutboundConfirmation, isBilibiliVideoLinkText } from './base.js'
 
 const DISCORD_API = 'https://discord.com/api/v10'
 const DISCORD_GATEWAY = 'wss://gateway.discord.gg/?v=10&encoding=json'
 const MIN_HEARTBEAT_MS = 5_000
 const MAX_HEARTBEAT_MS = 300_000
 const DEFAULT_HEARTBEAT_MS = 41_250
+const DISCORD_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+function isAllowedDiscordAttachmentUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return (
+      u.protocol === 'https:' &&
+      !u.port &&
+      !u.username &&
+      !u.password &&
+      (u.hostname === 'cdn.discordapp.com' || u.hostname === 'media.discordapp.net')
+    )
+  } catch {
+    return false
+  }
+}
+
+export interface DiscordAttachment {
+  id?: string
+  url?: string
+  content_type?: string
+  filename?: string
+  size?: number
+}
 
 export interface DiscordMessage {
   id: string
   channel_id: string
   author?: { id?: string; bot?: boolean }
   content?: string
+  attachments?: DiscordAttachment[]
   message_reference?: { message_id?: string }
 }
 
@@ -51,6 +79,30 @@ export class DiscordAdapter extends BaseAdapter<DiscordAdapterConfig> {
     const data = (text ? JSON.parse(text) : {}) as T & { message?: string }
     if (!r.ok) {
       throw new Error(`Discord ${method} ${endpoint} failed (${r.status}): ${data.message || text.slice(0, 120)}`)
+    }
+    return data
+  }
+
+  async #apiUpload<T = Record<string, unknown>>(
+    endpoint: string,
+    bytes: Buffer,
+    fileName: string,
+    mime: string,
+    content = '',
+  ): Promise<T> {
+    const form = new FormData()
+    if (content) form.append('payload_json', JSON.stringify({ content }))
+    form.append('files[0]', new Blob([new Uint8Array(bytes)], { type: mime }), fileName)
+    const r = await this.fetchImpl(`${DISCORD_API}${endpoint}`, {
+      method: 'POST',
+      headers: { Authorization: `Bot ${this.config.botToken}` },
+      body: form,
+      signal: AbortSignal.timeout(90_000),
+    })
+    const text = await r.text()
+    const data = (text ? JSON.parse(text) : {}) as T & { message?: string }
+    if (!r.ok) {
+      throw new Error(`Discord upload ${endpoint} failed (${r.status}): ${data.message || text.slice(0, 120)}`)
     }
     return data
   }
@@ -117,7 +169,7 @@ export class DiscordAdapter extends BaseAdapter<DiscordAdapterConfig> {
   }
 
   async handleDiscordMessage(msg: DiscordMessage): Promise<void> {
-    if (!msg || msg.author?.bot || !msg.content) return
+    if (!msg || msg.author?.bot) return
     if (!this.isAllowedUser(msg.author?.id, this.config.allowedUserIds)) return
 
     const channelId = String(msg.channel_id)
@@ -127,11 +179,109 @@ export class DiscordAdapter extends BaseAdapter<DiscordAdapterConfig> {
     }
 
     const replyId = msg.message_reference?.message_id ? String(msg.message_reference.message_id) : null
+    const topicId = isThreadMapped ? channelId : null
+    const text = String(msg.content || '').trim()
+
+    if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+      const isVideoAtt = (a: DiscordAttachment) => {
+        const ct = String(a.content_type || '')
+        const name = String(a.filename || '')
+        return /^video\//i.test(ct) || /\.(?:mp4|mov|m4v)$/i.test(name)
+      }
+      const isImageAtt = (a: DiscordAttachment) => {
+        const ct = String(a.content_type || '')
+        const name = String(a.filename || '')
+        return !isVideoAtt(a) && (/^image\//i.test(ct) || /\.(?:png|jpe?g|gif|webp)$/i.test(name))
+      }
+      const mediaAtts = msg.attachments.filter((a) => (isVideoAtt(a) || isImageAtt(a)) && a.url?.trim())
+      if (mediaAtts.length > 0) {
+        if (text.startsWith('/')) {
+          await this.apiCall('POST', `/channels/${channelId}/messages`, {
+            content: '未发送：请将指令和媒体分开发送。',
+            message_reference: { message_id: msg.id },
+          })
+          return
+        }
+        if (mediaAtts.length > 1) {
+          await this.apiCall('POST', `/channels/${channelId}/messages`, {
+            content: `未发送：请每次只发送单个图片或视频（当前收到 ${mediaAtts.length} 个附件）。`,
+            message_reference: { message_id: msg.id },
+          })
+          return
+        }
+        const target = this.resolveTargetForExternal({ replyToExternalId: replyId, topicId, contextId: channelId })
+        if (!target) {
+          await this.apiCall('POST', `/channels/${channelId}/messages`, {
+            content: '未找到对应好友，请先 /chat <好友> 或在好友线程/引用回复中发送媒体。',
+            message_reference: { message_id: msg.id },
+          })
+          return
+        }
+        const att = mediaAtts[0]!
+        const isVideo = isVideoAtt(att)
+        if (isVideo) {
+          await this.apiCall('POST', `/channels/${channelId}/messages`, {
+            content: '🎬 收到视频，正在下载并上传，请稍候…',
+            message_reference: { message_id: msg.id },
+          }).catch(() => {})
+        }
+        try {
+          let media: OutboundMedia
+          if (isVideo) {
+            const video = await downloadExternalVideo(
+              att.url!.trim(),
+              path.join(this.rootConfig.dataDir || './data', 'discord-media'),
+              {
+                fetchImpl: this.fetchImpl,
+                allowedUrl: isAllowedDiscordAttachmentUrl,
+                prefix: 'discord-video',
+              },
+            )
+            media = { kind: 'video', filePath: video.path, cleanup: true }
+          } else {
+            const img = await downloadExternalImage(att.url!.trim(), {
+              fetchImpl: this.fetchImpl,
+              allowedUrl: isAllowedDiscordAttachmentUrl,
+              prefix: 'discord-img',
+            })
+            media = { kind: 'image', buffer: img.buffer, mimeType: img.mimeType, fileName: img.name }
+          }
+          const res = await this.bus.enqueueOutbound({
+            uid: target.uid,
+            conversationId: target.conversationId,
+            text: '',
+            media,
+            source: this.name,
+          })
+          if (!isThreadMapped || text) {
+            const note = text ? '（附带文字未随媒体发送）' : ''
+            await this.apiCall('POST', `/channels/${channelId}/messages`, {
+              content: `${formatOutboundConfirmation(res)}${note}`,
+              message_reference: { message_id: msg.id },
+            })
+          }
+        } catch (err) {
+          await this.apiCall('POST', `/channels/${channelId}/messages`, {
+            content: `❌ 发送失败：${err instanceof Error ? err.message : String(err)}`,
+            message_reference: { message_id: msg.id },
+          })
+        }
+        return
+      }
+    }
+
+    if (!text) return
+    if (isBilibiliVideoLinkText(text)) {
+      await this.apiCall('POST', `/channels/${channelId}/messages`, {
+        content: '🎬 收到 B 站视频链接，正在下载并上传，请稍候…',
+        message_reference: { message_id: msg.id },
+      }).catch(() => {})
+    }
     try {
       const reply = await this.handleExternalText({
-        text: msg.content,
+        text,
         replyToExternalId: replyId,
-        topicId: isThreadMapped ? channelId : null,
+        topicId,
         contextId: channelId,
       })
       if (typeof reply === 'string') {
@@ -141,7 +291,7 @@ export class DiscordAdapter extends BaseAdapter<DiscordAdapterConfig> {
         })
       } else if (reply?.sent && !isThreadMapped) {
         await this.apiCall('POST', `/channels/${channelId}/messages`, {
-          content: `✅ 已回复 ${reply.result.nickname}`,
+          content: formatOutboundConfirmation(reply.result),
           message_reference: { message_id: msg.id },
         })
       }
@@ -172,6 +322,31 @@ export class DiscordAdapter extends BaseAdapter<DiscordAdapterConfig> {
     const sent = await this.apiCall<{ id?: string }>('POST', `/channels/${targetChannel}/messages`, { content })
     if (sent?.id) {
       this.store.saveMessageLink(this.name, String(sent.id), event.senderUid, event.conversationId)
+    }
+    if (!this.config.shareMediaAutoSend) return
+    const mediaItems = await this.resolveInboundMedia(event, this.fetchImpl)
+    for (const item of mediaItems) {
+      try {
+        const bytes = item.buffer ?? (item.path ? fs.readFileSync(item.path) : null)
+        if (!bytes || bytes.length === 0) continue
+        if (bytes.length > DISCORD_MAX_UPLOAD_BYTES) {
+          this.log(`[adapter:discord] media too large (${bytes.length}B), skipping upload`)
+          continue
+        }
+        const uploaded = await this.#apiUpload<{ id?: string }>(
+          `/channels/${targetChannel}/messages`,
+          bytes,
+          item.fileName,
+          item.mime,
+        )
+        if (uploaded?.id) {
+          this.store.saveMessageLink(this.name, String(uploaded.id), event.senderUid, event.conversationId)
+        }
+      } catch (err) {
+        this.log(
+          `[adapter:discord] inbound media upload failed (${item.kind}): ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
     }
   }
 

@@ -1,11 +1,17 @@
+import dns from 'node:dns/promises'
 import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import net from 'node:net'
 import path from 'node:path'
 import { chromium, type Page, type Response as PlaywrightResponse } from 'playwright-core'
 import type { DownloadedShareMedia, DownloadedShareMediaFile, FetchLike, Logger, ShareCardInfo } from '../types.js'
+import { isPrivateOrReservedIp } from './bilibili-media.js'
 
 const SHARE_PAGE_PREFIX = 'https://www.douyin.com/video/'
 const MAX_IMAGE_BYTES = 28 * 1024 * 1024
 const MAX_VIDEO_BYTES = 95 * 1024 * 1024
+const MAX_QQ_VIDEO_BYTES = 500 * 1024 * 1024
+const QQ_VIDEO_DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000
 const MAX_IMAGE_COUNT = 36
 const MEDIA_HOST_SUFFIXES = [
   'douyin.com',
@@ -292,25 +298,389 @@ async function fetchLimited(
   throw new Error('too many media redirects')
 }
 
-function isQqImageUrl(raw: string): boolean {
-  const u = new URL(raw)
-  return (
-    u.protocol === 'https:' &&
-    !u.port &&
-    !u.username &&
-    !u.password &&
-    /^(?:[a-z0-9-]+\.qpic\.cn|multimedia\.nt\.qq\.com(?:\.cn)?|(?:file|cdn)\.(?:qqbot|bot)\.qq\.com)$/.test(u.hostname)
-  )
+function isQqMediaUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return (
+      u.protocol === 'https:' &&
+      !u.port &&
+      !u.username &&
+      !u.password &&
+      /^(?:[a-z0-9-]+\.qpic\.cn|[a-z0-9-]+\.nt\.qq\.com(?:\.cn)?|(?:file|cdn)\.(?:qqbot|bot)\.qq\.com)$/.test(
+        u.hostname,
+      )
+    )
+  } catch {
+    return false
+  }
+}
+
+const MAX_EXTERNAL_IMAGE_BYTES = 10 * 1024 * 1024
+
+async function assertSafePublicMediaUrl(
+  raw: string,
+  {
+    allowedUrl,
+    lookupHost,
+  }: {
+    allowedUrl?: (url: string) => boolean
+    lookupHost?: (hostname: string) => Promise<string[]>
+  } = {},
+): Promise<void> {
+  if (allowedUrl) {
+    if (!allowedUrl(raw)) throw new Error('blocked media URL')
+    return
+  }
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    throw new Error('blocked media URL')
+  }
+  if (u.protocol !== 'https:' || u.username || u.password) throw new Error('blocked media URL')
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home.arpa')
+  ) {
+    throw new Error('blocked media URL')
+  }
+  if (net.isIP(host) !== 0) {
+    if (isPrivateOrReservedIp(host)) throw new Error('blocked private media IP')
+    return
+  }
+  if (!host.includes('.')) throw new Error('blocked media URL')
+  if (lookupHost) {
+    const ips = await lookupHost(host)
+    if (!ips.length || ips.some((ip) => isPrivateOrReservedIp(ip))) {
+      throw new Error('blocked private media IP')
+    }
+  }
+}
+
+async function defaultDnsLookup(hostname: string): Promise<string[]> {
+  const records = await dns.lookup(hostname, { all: true, verbatim: true })
+  return records.map((r) => r.address)
+}
+
+export function validateOutboundImageBuffer(
+  buffer: Buffer,
+  prefix = 'image',
+): { buffer: Buffer; mimeType: string; name: string } {
+  if (!buffer.length || buffer.length > MAX_EXTERNAL_IMAGE_BYTES) {
+    throw new Error('图片超过 10MB 上限或为空')
+  }
+  const type = sniffMediaType(buffer.subarray(0, 16))
+  if (!type || !['.jpg', '.png', '.gif', '.webp'].includes(type.ext)) {
+    throw new Error('不支持的图片格式')
+  }
+  return { buffer, mimeType: type.mime, name: `${prefix}-${crypto.randomUUID()}${type.ext}` }
+}
+
+export async function writeValidatedOutboundVideoBuffer(
+  buffer: Buffer,
+  outputDir: string,
+  prefix = 'video',
+): Promise<{ path: string; size: number }> {
+  if (buffer.length <= 16 || buffer.length > MAX_QQ_VIDEO_BYTES) {
+    throw new Error('视频超过 500MB 上限或为空')
+  }
+  const type = sniffMediaType(buffer.subarray(0, 64))
+  if (type?.kind !== 'video') throw new Error('不支持的视频格式')
+  await fsp.mkdir(outputDir, { recursive: true, mode: 0o700 })
+  const filePath = path.join(outputDir, `${prefix}-${crypto.randomUUID()}.mp4`)
+  await fsp.writeFile(filePath, buffer, { mode: 0o600 })
+  return { path: filePath, size: buffer.length }
+}
+
+export async function downloadExternalImage(
+  rawUrl: string,
+  {
+    fetchImpl = fetch,
+    headers = {},
+    allowedUrl,
+    lookupHost,
+    maxBytes = MAX_EXTERNAL_IMAGE_BYTES,
+    prefix = 'image',
+  }: {
+    fetchImpl?: FetchLike
+    headers?: Record<string, string>
+    allowedUrl?: (url: string) => boolean
+    lookupHost?: (hostname: string) => Promise<string[]>
+    maxBytes?: number
+    prefix?: string
+  } = {},
+): Promise<{ buffer: Buffer; mimeType: string; name: string }> {
+  let currentUrl = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl
+  const effectiveLookup = lookupHost ?? (fetchImpl === fetch && !allowedUrl ? defaultDnsLookup : undefined)
+  for (let redirect = 0; redirect <= 4; redirect++) {
+    await assertSafePublicMediaUrl(currentUrl, { allowedUrl, lookupHost: effectiveLookup })
+    const response = await fetchImpl(currentUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(20_000),
+    })
+    if (REDIRECT_STATUSES.has(response.status)) {
+      await response.body?.cancel().catch(() => {})
+      const location = response.headers.get('location')
+      if (!location) throw new Error(`图片下载失败：HTTP ${response.status}`)
+      currentUrl = new URL(location, currentUrl).toString()
+      continue
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`图片下载失败：HTTP ${response.status}`)
+    }
+    const contentLength = Number(response.headers.get('content-length') ?? 0)
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error('图片超过 10MB 上限')
+    }
+    const reader = response.body?.getReader()
+    let buffer: Buffer
+    if (!reader) {
+      buffer = Buffer.from(await response.arrayBuffer())
+      if (buffer.length > maxBytes) throw new Error('图片超过 10MB 上限')
+    } else {
+      const chunks: Buffer[] = []
+      let total = 0
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value?.length) continue
+        total += value.length
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error('图片超过 10MB 上限')
+        }
+        chunks.push(Buffer.from(value))
+      }
+      buffer = Buffer.concat(chunks, total)
+    }
+    return validateOutboundImageBuffer(buffer, prefix)
+  }
+  throw new Error('图片下载跳转次数过多')
+}
+
+export async function downloadExternalVideo(
+  rawUrl: string,
+  outputDir: string,
+  {
+    fetchImpl = fetch,
+    headers = {},
+    allowedUrl,
+    lookupHost,
+    maxBytes = MAX_QQ_VIDEO_BYTES,
+    prefix = 'video',
+  }: {
+    fetchImpl?: FetchLike
+    headers?: Record<string, string>
+    allowedUrl?: (url: string) => boolean
+    lookupHost?: (hostname: string) => Promise<string[]>
+    maxBytes?: number
+    prefix?: string
+  } = {},
+): Promise<{ path: string; size: number }> {
+  let currentUrl = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl
+  const effectiveLookup = lookupHost ?? (fetchImpl === fetch && !allowedUrl ? defaultDnsLookup : undefined)
+  await fsp.mkdir(outputDir, { recursive: true, mode: 0o700 })
+  const tempPath = path.join(outputDir, `${prefix}-${crypto.randomUUID()}.part`)
+  let size = 0
+  try {
+    let downloaded = false
+    for (let redirect = 0; redirect <= 4; redirect++) {
+      await assertSafePublicMediaUrl(currentUrl, { allowedUrl, lookupHost: effectiveLookup })
+      const response = await fetchImpl(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(QQ_VIDEO_DOWNLOAD_TIMEOUT_MS),
+      })
+      if (REDIRECT_STATUSES.has(response.status)) {
+        await response.body?.cancel().catch(() => {})
+        const location = response.headers.get('location')
+        if (!location) throw new Error(`视频下载失败：HTTP ${response.status}`)
+        currentUrl = new URL(location, currentUrl).toString()
+        continue
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(`视频下载失败：HTTP ${response.status}`)
+      }
+      const contentLength = Number(response.headers.get('content-length') ?? 0)
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        await response.body?.cancel().catch(() => {})
+        throw new Error('视频超过 500MB 上限')
+      }
+      const reader = response.body?.getReader()
+      const handle = await fsp.open(tempPath, 'w', 0o600)
+      try {
+        if (!reader) {
+          const buf = Buffer.from(await response.arrayBuffer())
+          size = buf.length
+          if (size > maxBytes) throw new Error('视频超过 500MB 上限')
+          await writeAll(handle, buf)
+        } else {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value?.length) continue
+            size += value.length
+            if (size > maxBytes) {
+              await reader.cancel().catch(() => {})
+              throw new Error('视频超过 500MB 上限')
+            }
+            await writeAll(handle, value)
+          }
+        }
+      } finally {
+        await handle.close().catch(() => {})
+      }
+      downloaded = true
+      break
+    }
+    if (!downloaded) throw new Error('视频下载跳转次数过多')
+    if (size <= 16) throw new Error('不支持的视频格式')
+    const head = await fsp.open(tempPath, 'r').then(async (handle) => {
+      try {
+        const buf = Buffer.alloc(64)
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+        return buf.subarray(0, bytesRead)
+      } finally {
+        await handle.close()
+      }
+    })
+    const type = sniffMediaType(head)
+    if (type?.kind !== 'video') throw new Error('不支持的视频格式')
+    const finalPath = path.join(outputDir, `${prefix}-${crypto.randomUUID()}.mp4`)
+    await fsp.rename(tempPath, finalPath)
+    await fsp.chmod(finalPath, 0o600).catch(() => {})
+    return { path: finalPath, size }
+  } catch (err) {
+    await fsp.rm(tempPath, { force: true }).catch(() => {})
+    throw err
+  }
 }
 
 export async function downloadQqImage(raw: string, fetchImpl: FetchLike = fetch) {
   const url = raw.startsWith('//') ? `https:${raw}` : raw.replace(/^http:\/\//i, 'https://')
-  const { buffer } = await fetchLimited(url, 10 * 1024 * 1024, 15000, {}, fetchImpl, isQqImageUrl).catch(() => {
+  const { buffer } = await fetchLimited(url, 10 * 1024 * 1024, 15000, {}, fetchImpl, isQqMediaUrl).catch(() => {
     throw new Error('QQ 图片下载失败，请使用 10MB 以内的图片重新发送')
   })
   const type = sniffMediaType(buffer.subarray(0, 16))
   if (!type || !['.jpg', '.png', '.gif', '.webp'].includes(type.ext)) throw new Error('不支持的图片格式')
   return { buffer, mimeType: type.mime, name: `emoji-${crypto.randomUUID()}${type.ext}` }
+}
+
+async function writeAll(handle: Awaited<ReturnType<typeof fsp.open>>, data: Uint8Array): Promise<void> {
+  let offset = 0
+  while (offset < data.length) {
+    const { bytesWritten } = await handle.write(data, offset, data.length - offset)
+    if (bytesWritten <= 0) throw new Error('failed to write QQ video')
+    offset += bytesWritten
+  }
+}
+
+export async function downloadQqVideo(
+  raw: string,
+  outputDir: string,
+  fetchImpl: FetchLike = fetch,
+  log?: Logger,
+): Promise<{ path: string; size: number }> {
+  const initialUrl = raw.startsWith('//') ? `https:${raw}` : raw.replace(/^http:\/\//i, 'https://')
+  await fsp.mkdir(outputDir, { recursive: true, mode: 0o700 })
+  const tempPath = path.join(outputDir, `qq-video-${crypto.randomUUID()}.part`)
+  let currentUrl = initialUrl
+  let size = 0
+  try {
+    let downloaded = false
+    for (let redirect = 0; redirect <= 4; redirect++) {
+      if (!isQqMediaUrl(currentUrl)) {
+        let host = 'invalid'
+        try {
+          host = new URL(currentUrl).hostname
+        } catch {}
+        log?.(`[share-media] blocked QQ video host=${host}`)
+        throw new Error('QQ 视频下载失败：来源地址不在受信任的 QQ 媒体域名内')
+      }
+      const response = await fetchImpl(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(QQ_VIDEO_DOWNLOAD_TIMEOUT_MS),
+      })
+      if (REDIRECT_STATUSES.has(response.status)) {
+        await response.body?.cancel().catch(() => {})
+        const location = response.headers.get('location')
+        if (!location) throw new Error(`QQ 视频下载失败：HTTP ${response.status}`)
+        currentUrl = new URL(location, currentUrl).toString()
+        continue
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(`QQ 视频下载失败：HTTP ${response.status}`)
+      }
+      const contentLength = Number(response.headers.get('content-length') ?? 0)
+      if (Number.isFinite(contentLength) && contentLength > MAX_QQ_VIDEO_BYTES) {
+        await response.body?.cancel().catch(() => {})
+        throw new Error('QQ 视频下载失败：视频超过 500MB 上限')
+      }
+      const reader = response.body?.getReader()
+      const handle = await fsp.open(tempPath, 'w', 0o600)
+      try {
+        if (!reader) {
+          const buf = Buffer.from(await response.arrayBuffer())
+          size = buf.length
+          if (size > MAX_QQ_VIDEO_BYTES) throw new Error('QQ 视频下载失败：视频超过 500MB 上限')
+          await writeAll(handle, buf)
+        } else {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value?.length) continue
+            size += value.length
+            if (size > MAX_QQ_VIDEO_BYTES) {
+              await reader.cancel().catch(() => {})
+              throw new Error('QQ 视频下载失败：视频超过 500MB 上限')
+            }
+            await writeAll(handle, value)
+          }
+        }
+      } finally {
+        await handle.close().catch(() => {})
+      }
+      downloaded = true
+      break
+    }
+    if (!downloaded) throw new Error('QQ 视频下载失败：跳转次数过多')
+    if (size <= 16) throw new Error('不支持的视频格式')
+    const head = await fsp.open(tempPath, 'r').then(async (handle) => {
+      try {
+        const buf = Buffer.alloc(64)
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+        return buf.subarray(0, bytesRead)
+      } finally {
+        await handle.close()
+      }
+    })
+    const type = sniffMediaType(head)
+    if (type?.kind !== 'video') throw new Error('不支持的视频格式')
+    const finalPath = path.join(outputDir, `qq-video-${crypto.randomUUID()}.mp4`)
+    await fsp.rename(tempPath, finalPath)
+    await fsp.chmod(finalPath, 0o600).catch(() => {})
+    return { path: finalPath, size }
+  } catch (err) {
+    await fsp.rm(tempPath, { force: true }).catch(() => {})
+    if (err instanceof Error && (err.message.startsWith('QQ 视频下载失败') || err.message === '不支持的视频格式')) {
+      throw err
+    }
+    throw new Error('QQ 视频下载失败，请使用 500MB 以内的 MP4 视频重新发送')
+  }
 }
 
 export async function downloadSticker(content: string, fetchImpl: FetchLike = fetch) {

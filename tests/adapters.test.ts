@@ -11,7 +11,7 @@ import { TelegramAdapter } from '../src/adapters/telegram.js'
 import { WebhookAdapter } from '../src/adapters/webhook.js'
 import { parseConfig } from '../src/config.js'
 import { MessageBus } from '../src/core/bus.js'
-import { downloadQqImage } from '../src/core/share-media.js'
+import { downloadQqImage, downloadQqVideo } from '../src/core/share-media.js'
 import { BridgeStore } from '../src/core/store.js'
 import type { FetchLike, GatewayLike, OutboundRequest } from '../src/types.js'
 
@@ -143,6 +143,70 @@ describe('Bidirectional Adapters', () => {
       }),
     ).rejects.toThrow()
     expect(requests).toBe(1)
+  })
+
+  it('routes QQ video attachments, requires /video confirmation for mixed captions, and validates downloadQqVideo', async () => {
+    const { store, bus, gateway, baseCfg, sent } = makeEnv()
+    const replies: string[] = []
+    const adapter = new QqOfficialAdapter({
+      config: { ...baseCfg.adapters.qqOfficial, openid: 'me' },
+      rootConfig: baseCfg,
+      bus,
+      store,
+      gateway,
+      log: () => {},
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('getAppAccessToken')) return Response.json({ access_token: 'mock', expires_in: 600 })
+        replies.push(JSON.parse(String(init?.body)).content)
+        return Response.json({ id: 'ok' })
+      },
+    })
+    const videoFile = { url: 'https://multimedia.nt.qq.com.cn/video.mp4', content_type: 'video/mp4' }
+    const author = { user_openid: 'me' }
+    try {
+      store.setKv('focus:qqOfficial:me', '200')
+      await adapter.handleC2CEvent({ author, id: 'v1', content: '[视频]', attachments: [videoFile] })
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toMatchObject({ uid: '200', text: '', qqVideoUrl: videoFile.url, source: 'qqOfficial' })
+
+      await adapter.handleC2CEvent({ author, id: 'v2', content: '附带说明', attachments: [videoFile] })
+      expect(sent).toHaveLength(1)
+      const confirmCmd = replies.at(-1)?.split('\n').at(-1)
+      expect(confirmCmd).toMatch(/^\/video [0-9a-f]{8}$/)
+      await adapter.handleC2CEvent({ author, id: 'v3', content: confirmCmd })
+      expect(sent).toHaveLength(2)
+      expect(sent[1]).toMatchObject({ uid: '200', text: '', qqVideoUrl: videoFile.url })
+
+      await adapter.handleC2CEvent({ author, id: 'v4', attachments: [{ content_type: 'video/mp4' }] })
+      expect(replies.at(-1)).toContain('视频地址')
+      await adapter.handleC2CEvent({
+        author,
+        id: 'v5',
+        attachments: [videoFile, { url: 'https://c2cpicdw.qpic.cn/img', content_type: 'image/png' }],
+      })
+      expect(replies.at(-1)).toContain('分开发送')
+      expect(sent).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+
+    const mp4 = Buffer.alloc(128, 0)
+    mp4.writeUInt32BE(24, 0)
+    mp4.write('ftypisom', 4, 'latin1')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-video-dl-'))
+    try {
+      const ok = await downloadQqVideo(videoFile.url, tmpDir, async () => new Response(mp4))
+      expect(ok.size).toBe(mp4.length)
+      expect(fs.existsSync(ok.path)).toBe(true)
+      await expect(
+        downloadQqVideo(videoFile.url, tmpDir, async () => new Response('<html>bad</html>')),
+      ).rejects.toThrow('不支持的视频格式')
+      await expect(
+        downloadQqVideo(videoFile.url, tmpDir, async () => Response.redirect('https://example.org/evil.mp4')),
+      ).rejects.toThrow('受信任的 QQ 媒体域名')
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 
   it('WebhookAdapter handles HTTP REST + WebSocket with Bearer auth', async () => {
@@ -664,6 +728,340 @@ describe('Bidirectional Adapters', () => {
       expect(messages[1]?.media).toEqual({ file_info: 'file-info-1' })
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true })
+      store.close()
+    }
+  })
+
+  it('TelegramAdapter supports bidirectional photos, videos, stickers, and share media auto-send', async () => {
+    const { store, bus, gateway, baseCfg, sent } = makeEnv()
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-media-test-'))
+    const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+    const mp4 = Buffer.alloc(128, 0)
+    mp4.writeUInt32BE(24, 0)
+    mp4.write('ftypisom', 4, 'latin1')
+    const videoFile = path.join(tmpDir, 'share.mp4')
+    fs.writeFileSync(videoFile, mp4)
+
+    const calledMethods: string[] = []
+    gateway.downloadShareMedia = async (itemId) => ({
+      itemId,
+      kind: 'video',
+      title: '测试视频',
+      files: [{ kind: 'video', path: videoFile, size: mp4.length, mime: 'video/mp4' }],
+    })
+    const adapter = new TelegramAdapter({
+      config: {
+        ...baseCfg.adapters.telegram,
+        enabled: true,
+        botToken: 'fake-tg-token',
+        chatId: '-1001234',
+        shareMediaAutoSend: true,
+      },
+      rootConfig: { ...baseCfg, dataDir: tmpDir },
+      bus,
+      store,
+      gateway,
+      log: () => {},
+      fetchImpl: async (url) => {
+        const u = String(url)
+        if (u.includes('/file/botfake-tg-token/photos/1.gif')) return new Response(gif)
+        if (u.includes('/file/botfake-tg-token/videos/1.mp4')) return new Response(mp4)
+        const method = u.split('/').at(-1) || ''
+        calledMethods.push(method)
+        if (method === 'getFile') {
+          const filePath = calledMethods.filter((m) => m === 'getFile').length === 1 ? 'photos/1.gif' : 'videos/1.mp4'
+          return Response.json({ ok: true, result: { file_path: filePath } })
+        }
+        return Response.json({ ok: true, result: { message_id: calledMethods.length + 100 } })
+      },
+    })
+
+    try {
+      await adapter.onInbound({
+        ownerUid: '100',
+        senderUid: '200',
+        senderName: 'Alice',
+        conversationId: '0:1:100:200',
+        msgId: 'tg-in-1',
+        text: '测试视频',
+        shareCard: {
+          itemId: '1234567890123456789',
+          title: '测试视频',
+          link: 'https://www.douyin.com/video/1234567890123456789',
+          messageType: 8,
+        },
+      })
+      expect(calledMethods).toContain('sendVideo')
+
+      store.setKv('focus:telegram:-1001234', '200')
+      await adapter.handleUpdateMessage({
+        message_id: 201,
+        chat: { id: -1001234 },
+        from: { id: 99 },
+        photo: [{ file_id: 'photo-1' }],
+      })
+      await adapter.handleUpdateMessage({
+        message_id: 202,
+        chat: { id: -1001234 },
+        from: { id: 99 },
+        video: { file_id: 'video-1', mime_type: 'video/mp4' },
+      })
+      expect(sent).toHaveLength(2)
+      expect(sent[0]?.media).toMatchObject({ kind: 'image', mimeType: 'image/gif' })
+      expect(sent[1]?.media).toMatchObject({ kind: 'video', cleanup: true })
+      if (sent[1]?.media?.filePath) fs.rmSync(sent[1].media.filePath, { force: true })
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+      store.close()
+    }
+  })
+
+  it('DiscordAdapter supports bidirectional image/video attachments and share media auto-send', async () => {
+    const { store, bus, gateway, baseCfg, sent } = makeEnv()
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-media-test-'))
+    const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+    const mp4 = Buffer.alloc(128, 0)
+    mp4.writeUInt32BE(24, 0)
+    mp4.write('ftypisom', 4, 'latin1')
+    const videoFile = path.join(tmpDir, 'share.mp4')
+    fs.writeFileSync(videoFile, mp4)
+
+    let multipartUploads = 0
+    gateway.downloadShareMedia = async (itemId) => ({
+      itemId,
+      kind: 'video',
+      title: '测试视频',
+      files: [{ kind: 'video', path: videoFile, size: mp4.length, mime: 'video/mp4' }],
+    })
+    const adapter = new DiscordAdapter({
+      config: {
+        ...baseCfg.adapters.discord,
+        enabled: true,
+        botToken: 'fake-dc-token',
+        channelId: 'chan-1',
+        useThreads: false,
+        shareMediaAutoSend: true,
+      },
+      rootConfig: { ...baseCfg, dataDir: tmpDir },
+      bus,
+      store,
+      gateway,
+      log: () => {},
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u === 'https://cdn.discordapp.com/attachments/1/a.gif') return new Response(gif)
+        if (u === 'https://cdn.discordapp.com/attachments/1/v.mp4') return new Response(mp4)
+        if (init?.body instanceof FormData) multipartUploads++
+        return Response.json({ id: `dc-msg-${multipartUploads + 1}` })
+      },
+    })
+
+    try {
+      await adapter.onInbound({
+        ownerUid: '100',
+        senderUid: '200',
+        senderName: 'Alice',
+        conversationId: '0:1:100:200',
+        msgId: 'dc-in-1',
+        text: '测试视频',
+        shareCard: {
+          itemId: '1234567890123456789',
+          title: '测试视频',
+          link: 'https://www.douyin.com/video/1234567890123456789',
+          messageType: 8,
+        },
+      })
+      expect(multipartUploads).toBe(1)
+
+      store.setKv('focus:discord:chan-1', '200')
+      await adapter.handleDiscordMessage({
+        id: 'dm-1',
+        channel_id: 'chan-1',
+        author: { id: 'u1' },
+        attachments: [{ url: 'https://cdn.discordapp.com/attachments/1/a.gif', content_type: 'image/gif' }],
+      })
+      await adapter.handleDiscordMessage({
+        id: 'dm-2',
+        channel_id: 'chan-1',
+        author: { id: 'u1' },
+        attachments: [{ url: 'https://cdn.discordapp.com/attachments/1/v.mp4', content_type: 'video/mp4' }],
+      })
+      expect(sent).toHaveLength(2)
+      expect(sent[0]?.media).toMatchObject({ kind: 'image', mimeType: 'image/gif' })
+      expect(sent[1]?.media).toMatchObject({ kind: 'video', cleanup: true })
+      if (sent[1]?.media?.filePath) fs.rmSync(sent[1].media.filePath, { force: true })
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+      store.close()
+    }
+  })
+
+  it('FeishuAdapter supports bidirectional image/video messages and share media auto-send', async () => {
+    const { store, bus, gateway, baseCfg, sent } = makeEnv()
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fs-media-test-'))
+    const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+    const mp4 = Buffer.alloc(128, 0)
+    mp4.writeUInt32BE(24, 0)
+    mp4.write('ftypisom', 4, 'latin1')
+    const videoFile = path.join(tmpDir, 'share.mp4')
+    fs.writeFileSync(videoFile, mp4)
+
+    const sentMsgTypes: string[] = []
+    gateway.downloadShareMedia = async (itemId) => ({
+      itemId,
+      kind: 'video',
+      title: '测试视频',
+      files: [{ kind: 'video', path: videoFile, size: mp4.length, mime: 'video/mp4' }],
+    })
+    const adapter = new FeishuAdapter({
+      config: {
+        ...baseCfg.adapters.feishu,
+        enabled: true,
+        appId: 'cli_test',
+        appSecret: 'sec_test',
+        receiveId: 'ou_1',
+        callbackPort: 0,
+        shareMediaAutoSend: true,
+      },
+      rootConfig: { ...baseCfg, dataDir: tmpDir },
+      bus,
+      store,
+      gateway,
+      log: () => {},
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.includes('tenant_access_token'))
+          return Response.json({ code: 0, tenant_access_token: 'tok', expire: 7200 })
+        if (u.endsWith('/im/v1/files')) return Response.json({ code: 0, data: { file_key: 'fk-1' } })
+        if (u.endsWith('/im/v1/images')) return Response.json({ code: 0, data: { image_key: 'ik-1' } })
+        if (u.includes('/resources/img_key_1')) return new Response(gif)
+        if (u.includes('/resources/vid_key_1')) return new Response(mp4)
+        if (u.includes('/im/v1/messages')) {
+          const body = JSON.parse(String(init?.body || '{}')) as { msg_type?: string }
+          if (body.msg_type) sentMsgTypes.push(body.msg_type)
+          return Response.json({ code: 0, data: { message_id: `fm-${sentMsgTypes.length}` } })
+        }
+        return Response.json({ code: 0 })
+      },
+    })
+
+    try {
+      await adapter.onInbound({
+        ownerUid: '100',
+        senderUid: '200',
+        senderName: 'Alice',
+        conversationId: '0:1:100:200',
+        msgId: 'fs-in-1',
+        text: '测试视频',
+        shareCard: {
+          itemId: '1234567890123456789',
+          title: '测试视频',
+          link: 'https://www.douyin.com/video/1234567890123456789',
+          messageType: 8,
+        },
+      })
+      expect(sentMsgTypes).toEqual(['text', 'media'])
+
+      store.setKv('focus:feishu:chat_1', '200')
+      await adapter.handleFeishuEvent({
+        sender: { sender_id: { open_id: 'ou_1' } },
+        message: {
+          message_id: 'om_1',
+          chat_id: 'chat_1',
+          message_type: 'image',
+          content: JSON.stringify({ image_key: 'img_key_1' }),
+        },
+      })
+      await adapter.handleFeishuEvent({
+        sender: { sender_id: { open_id: 'ou_1' } },
+        message: {
+          message_id: 'om_2',
+          chat_id: 'chat_1',
+          message_type: 'media',
+          content: JSON.stringify({ file_key: 'vid_key_1' }),
+        },
+      })
+      expect(sent).toHaveLength(2)
+      expect(sent[0]?.media).toMatchObject({ kind: 'image', mimeType: 'image/gif' })
+      expect(sent[1]?.media).toMatchObject({ kind: 'video', cleanup: true })
+      if (sent[1]?.media?.filePath) fs.rmSync(sent[1].media.filePath, { force: true })
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+      store.close()
+    }
+  })
+
+  it('OneBot11Adapter & WebhookAdapter support bidirectional base64/URL image and video media', async () => {
+    const { store, bus, gateway, baseCfg, sent } = makeEnv()
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ob-wh-media-test-'))
+    const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+    const mp4 = Buffer.alloc(128, 0)
+    mp4.writeUInt32BE(24, 0)
+    mp4.write('ftypisom', 4, 'latin1')
+
+    const ob = new OneBot11Adapter({
+      config: { ...baseCfg.adapters.onebot11, enabled: true, mode: 'onebot-server', serverPort: 0 },
+      rootConfig: { ...baseCfg, dataDir: tmpDir },
+      bus,
+      store,
+      gateway,
+      log: () => {},
+    })
+    const wh = new WebhookAdapter({
+      config: {
+        ...baseCfg.adapters.webhook,
+        enabled: true,
+        port: 0,
+        token: 'tok-media',
+        shareMediaAutoSend: true,
+      },
+      rootConfig: { ...baseCfg, dataDir: tmpDir },
+      bus,
+      store,
+      gateway,
+      log: () => {},
+      fetchImpl: async () => new Response(gif),
+    })
+
+    try {
+      await ob.start()
+      const ws = new WebSocket(`ws://127.0.0.1:${ob.boundPort}`)
+      await new Promise<void>((resolve) => ws.once('open', resolve))
+      const ackPromise = new Promise<Record<string, unknown>>((resolve) => {
+        ws.on('message', (raw) => {
+          const d = JSON.parse(raw.toString('utf8')) as Record<string, unknown>
+          if (d.echo === 'e-img') resolve(d)
+        })
+      })
+      ws.send(
+        JSON.stringify({
+          action: 'send_private_msg',
+          params: {
+            user_id: '200',
+            message: [{ type: 'image', data: { file: `base64://${gif.toString('base64')}` } }],
+          },
+          echo: 'e-img',
+        }),
+      )
+      const ack = await ackPromise
+      expect(ack.status).toBe('ok')
+      ws.close()
+
+      await wh.start()
+      const r = await fetch(`http://127.0.0.1:${wh.boundPort}/send`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer tok-media', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: '200', videoBase64: mp4.toString('base64') }),
+      })
+      expect(r.status).toBe(200)
+      expect(sent).toHaveLength(2)
+      expect(sent[0]?.media).toMatchObject({ kind: 'image', mimeType: 'image/gif' })
+      expect(sent[1]?.media).toMatchObject({ kind: 'video', cleanup: true })
+      if (sent[1]?.media?.filePath) fs.rmSync(sent[1].media.filePath, { force: true })
+    } finally {
+      await ob.stop()
+      await wh.stop()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
       store.close()
     }
   })

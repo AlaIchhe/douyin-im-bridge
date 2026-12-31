@@ -1,8 +1,18 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import WebSocket, { WebSocketServer } from 'ws'
 import type { OneBot11AdapterConfig } from '../config.js'
-import type { InboundEvent, SystemAlert } from '../types.js'
-import { BaseAdapter, type BaseAdapterOptions } from './base.js'
+import {
+  downloadExternalImage,
+  downloadExternalVideo,
+  validateOutboundImageBuffer,
+  writeValidatedOutboundVideoBuffer,
+} from '../core/share-media.js'
+import type { FetchLike, InboundEvent, OutboundMedia, SystemAlert } from '../types.js'
+import { BaseAdapter, type BaseAdapterOptions, formatOutboundConfirmation, isBilibiliVideoLinkText } from './base.js'
+
+const ONEBOT_MAX_BASE64_MEDIA_BYTES = 25 * 1024 * 1024
 
 interface OneBotSegment {
   type: string
@@ -17,7 +27,56 @@ interface OneBotEvent {
   raw_message?: string
   message?: string | OneBotSegment[]
   echo?: string
-  data?: { message_id?: string | number }
+  data?: { message_id?: string | number; url?: string; file?: string }
+}
+
+function unescapeCqParam(value: string): string {
+  return value.replaceAll('&amp;', '&').replaceAll('&#91;', '[').replaceAll('&#93;', ']').replaceAll('&#44;', ',')
+}
+
+function extractOneBotMedia(
+  message: string | OneBotSegment[] | undefined,
+  rawMessage = '',
+): Array<{ kind: 'image' | 'video'; source: string; isFileId?: boolean }> {
+  const items: Array<{ kind: 'image' | 'video'; source: string; isFileId?: boolean }> = []
+  if (Array.isArray(message)) {
+    for (const seg of message) {
+      if (seg.type !== 'image' && seg.type !== 'video') continue
+      const url = typeof seg.data?.url === 'string' ? seg.data.url.trim() : ''
+      const file = typeof seg.data?.file === 'string' ? seg.data.file.trim() : ''
+      const chosen = url || file
+      if (!chosen) continue
+      items.push({
+        kind: seg.type,
+        source: chosen,
+        isFileId: !url && !/^https?:\/\//i.test(file) && !file.startsWith('base64://'),
+      })
+    }
+    return items
+  }
+  const src = typeof message === 'string' && message ? message : rawMessage
+  const cqRe = /\[CQ:(image|video),([^\]]+)\]/g
+  for (const match of src.matchAll(cqRe)) {
+    const kind = match[1] as 'image' | 'video'
+    const params = match[2] || ''
+    const kv = new Map<string, string>()
+    for (const part of params.split(',')) {
+      const eq = part.indexOf('=')
+      if (eq > 0) {
+        kv.set(part.slice(0, eq).trim(), unescapeCqParam(part.slice(eq + 1).trim()))
+      }
+    }
+    const url = kv.get('url') || ''
+    const file = kv.get('file') || ''
+    const chosen = url || file
+    if (!chosen) continue
+    items.push({
+      kind,
+      source: chosen,
+      isFileId: !url && !/^https?:\/\//i.test(file) && !file.startsWith('base64://'),
+    })
+  }
+  return items
 }
 
 /**
@@ -26,6 +85,7 @@ interface OneBotEvent {
  * - mode="onebot-server": Exposes Douyin IM directly as an OneBot v11 WS Server for Koishi / NoneBot2 / AstrBot
  */
 export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
+  private readonly fetchImpl: FetchLike
   private ws: WebSocket | null = null
   private wss: WebSocketServer | null = null
   private readonly serverClients = new Set<WebSocket>()
@@ -34,8 +94,9 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
   private stopped = false
   boundPort = 0
 
-  constructor(opts: Omit<BaseAdapterOptions<OneBot11AdapterConfig>, 'name'>) {
+  constructor(opts: Omit<BaseAdapterOptions<OneBot11AdapterConfig>, 'name'> & { fetchImpl?: FetchLike }) {
     super({ ...opts, name: 'onebot11' })
+    this.fetchImpl = opts.fetchImpl || fetch
   }
 
   override async start(): Promise<void> {
@@ -111,6 +172,49 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
     })
   }
 
+  async #resolveOneBotOutboundMedia(item: {
+    kind: 'image' | 'video'
+    source: string
+    isFileId?: boolean
+  }): Promise<OutboundMedia> {
+    let source = item.source.trim()
+    if (item.isFileId && item.kind === 'image' && this.ws?.readyState === 1) {
+      try {
+        const info = await this.#callOneBotAction('get_image', { file: source })
+        if (typeof info?.data?.url === 'string' && info.data.url.trim()) {
+          source = info.data.url.trim()
+        }
+      } catch {
+        // Fall through to validation error if source is not downloadable.
+      }
+    }
+    if (source.startsWith('base64://')) {
+      const buf = Buffer.from(source.slice('base64://'.length), 'base64')
+      if (item.kind === 'image') {
+        const img = validateOutboundImageBuffer(buf, 'ob-img')
+        return { kind: 'image', buffer: img.buffer, mimeType: img.mimeType, fileName: img.name }
+      }
+      const video = await writeValidatedOutboundVideoBuffer(
+        buf,
+        path.join(this.rootConfig.dataDir || './data', 'onebot-media'),
+        'ob-video',
+      )
+      return { kind: 'video', filePath: video.path, cleanup: true }
+    }
+    if (/^http:\/\//i.test(source)) {
+      source = source.replace(/^http:\/\//i, 'https://')
+    }
+    if (item.kind === 'image') {
+      const img = await downloadExternalImage(source, { fetchImpl: this.fetchImpl, prefix: 'ob-img' })
+      return { kind: 'image', buffer: img.buffer, mimeType: img.mimeType, fileName: img.name }
+    }
+    const video = await downloadExternalVideo(source, path.join(this.rootConfig.dataDir || './data', 'onebot-media'), {
+      fetchImpl: this.fetchImpl,
+      prefix: 'ob-video',
+    })
+    return { kind: 'video', filePath: video.path, cleanup: true }
+  }
+
   async #handleOneBotIncomingMessage(evt: OneBotEvent): Promise<void> {
     const senderId = String(evt.user_id || '')
     if (!this.isAllowedUser(senderId, this.config.allowedUserIds)) return
@@ -138,17 +242,58 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
       const m = rawMsg.match(/\[CQ:reply,id=([^,\]]+)\]/)
       if (m?.[1]) {
         replyId = m[1]
-        text = rawMsg.replace(/\[CQ:[^\]]+\]/g, '').trim()
       }
+      text = rawMsg.replace(/\[CQ:[^\]]+\]/g, '').trim()
+    }
+
+    const contextId = evt.message_type === 'group' && evt.group_id ? `group:${evt.group_id}` : `user:${senderId}`
+    const mediaItems = extractOneBotMedia(evt.message, rawMsg)
+    if (mediaItems.length > 0) {
+      if (text.startsWith('/')) {
+        await this.#sendBackOneBot(evt, '未发送：请将指令和媒体分开发送。')
+        return
+      }
+      if (mediaItems.length > 1) {
+        await this.#sendBackOneBot(evt, `未发送：请每次只发送单个图片或视频（当前收到 ${mediaItems.length} 个）。`)
+        return
+      }
+      const target = this.resolveTargetForExternal({ replyToExternalId: replyId, contextId })
+      if (!target) {
+        await this.#sendBackOneBot(evt, '未找到对应好友，请先 /chat <好友> 或引用好友消息后再发送媒体。')
+        return
+      }
+      const item = mediaItems[0]!
+      if (item.kind === 'video') {
+        await this.#sendBackOneBot(evt, '🎬 收到视频，正在下载并上传，请稍候…').catch(() => {})
+      }
+      try {
+        const media = await this.#resolveOneBotOutboundMedia(item)
+        const res = await this.bus.enqueueOutbound({
+          uid: target.uid,
+          conversationId: target.conversationId,
+          text: '',
+          media,
+          source: this.name,
+        })
+        const note = text ? '（附带文字未随媒体发送）' : ''
+        await this.#sendBackOneBot(evt, `${formatOutboundConfirmation(res)}${note}`)
+      } catch (err) {
+        await this.#sendBackOneBot(evt, `❌ 抖音发送失败：${err instanceof Error ? err.message : String(err)}`)
+      }
+      return
+    }
+
+    if (!text) return
+    if (isBilibiliVideoLinkText(text)) {
+      await this.#sendBackOneBot(evt, '🎬 收到 B 站视频链接，正在下载并上传，请稍候…').catch(() => {})
     }
 
     try {
-      const contextId = evt.message_type === 'group' && evt.group_id ? `group:${evt.group_id}` : `user:${senderId}`
       const reply = await this.handleExternalText({ text, replyToExternalId: replyId, contextId })
       if (typeof reply === 'string') {
         await this.#sendBackOneBot(evt, reply)
       } else if (reply?.sent) {
-        await this.#sendBackOneBot(evt, `✅ 已回复抖音好友 ${reply.result.nickname}`)
+        await this.#sendBackOneBot(evt, formatOutboundConfirmation(reply.result))
       }
     } catch (err) {
       await this.#sendBackOneBot(evt, `❌ 抖音发送失败：${err instanceof Error ? err.message : String(err)}`)
@@ -229,6 +374,25 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
           if (reqObj.action === 'send_private_msg') {
             const p = reqObj.params || {}
             const msgField = p.message
+            const mediaItems = extractOneBotMedia(
+              msgField as string | OneBotSegment[] | undefined,
+              typeof msgField === 'string' ? msgField : '',
+            )
+            if (mediaItems.length > 0) {
+              if (mediaItems.length > 1) {
+                respond(false, null, 'only one media attachment per message is supported')
+                return
+              }
+              const media = await this.#resolveOneBotOutboundMedia(mediaItems[0]!)
+              const res = await this.bus.enqueueOutbound({
+                uid: String(p.user_id),
+                text: '',
+                media,
+                source: 'onebot11-server',
+              })
+              respond(true, { message_id: res.serverMessageId })
+              return
+            }
             const text = Array.isArray(msgField)
               ? (msgField as OneBotSegment[])
                   .filter((s) => s.type === 'text')
@@ -254,6 +418,18 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
 
   override async onInbound(event: InboundEvent): Promise<void> {
     if (this.config.mode === 'onebot-server') {
+      const mediaSegments: OneBotSegment[] = []
+      if (this.config.shareMediaAutoSend) {
+        const items = await this.resolveInboundMedia(event, this.fetchImpl)
+        for (const item of items) {
+          const bytes = item.buffer ?? (item.path ? fs.readFileSync(item.path) : null)
+          if (!bytes || bytes.length === 0 || bytes.length > ONEBOT_MAX_BASE64_MEDIA_BYTES) continue
+          mediaSegments.push({
+            type: item.kind === 'video' ? 'video' : 'image',
+            data: { file: `base64://${bytes.toString('base64')}` },
+          })
+        }
+      }
       const obEvent = {
         time: Math.floor((event.timestamp || Date.now()) / 1000),
         self_id: Number(event.ownerUid || 0),
@@ -262,7 +438,8 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
         sub_type: 'friend',
         message_id: event.msgId,
         user_id: event.senderUid,
-        message: event.text,
+        message:
+          mediaSegments.length > 0 ? [{ type: 'text', data: { text: event.text } }, ...mediaSegments] : event.text,
         raw_message: event.text,
         sender: { user_id: event.senderUid, nickname: event.senderName },
       }
@@ -284,6 +461,34 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
     const externalMsgId = res?.data?.message_id
     if (externalMsgId != null) {
       this.store.saveMessageLink(this.name, String(externalMsgId), event.senderUid, event.conversationId)
+    }
+    if (!this.config.shareMediaAutoSend) return
+    const mediaItems = await this.resolveInboundMedia(event, this.fetchImpl)
+    for (const item of mediaItems) {
+      try {
+        const bytes = item.buffer ?? (item.path ? fs.readFileSync(item.path) : null)
+        if (!bytes || bytes.length === 0) continue
+        if (bytes.length > ONEBOT_MAX_BASE64_MEDIA_BYTES) {
+          this.log(`[adapter:onebot11] media too large (${bytes.length}B), skipping upload`)
+          continue
+        }
+        const seg: OneBotSegment = {
+          type: item.kind === 'video' ? 'video' : 'image',
+          data: { file: `base64://${bytes.toString('base64')}` },
+        }
+        const mediaRes = await this.#callOneBotAction(isGroup ? 'send_group_msg' : 'send_private_msg', {
+          [isGroup ? 'group_id' : 'user_id']: Number(targetId),
+          message: [seg],
+        })
+        const mediaMsgId = mediaRes?.data?.message_id
+        if (mediaMsgId != null) {
+          this.store.saveMessageLink(this.name, String(mediaMsgId), event.senderUid, event.conversationId)
+        }
+      } catch (err) {
+        this.log(
+          `[adapter:onebot11] inbound media send failed (${item.kind}): ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
     }
   }
 

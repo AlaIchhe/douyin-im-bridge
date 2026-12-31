@@ -19,7 +19,8 @@
       "port": 18080,
       "token": "change-me-strong-token",
       "webhookUrl": "",
-      "webhookSecret": ""
+      "webhookSecret": "",
+      "shareMediaAutoSend": false
     },
     "telegram": {
       "enabled": false,
@@ -28,7 +29,8 @@
       "chatId": "",
       "useTopics": false,
       "allowedUserIds": [],
-      "pollIntervalMs": 1500
+      "pollIntervalMs": 1500,
+      "shareMediaAutoSend": false
     },
     "onebot11": {
       "enabled": false,
@@ -39,14 +41,16 @@
       "targetId": "",
       "allowedUserIds": [],
       "serverHost": "127.0.0.1",
-      "serverPort": 18081
+      "serverPort": 18081,
+      "shareMediaAutoSend": false
     },
     "discord": {
       "enabled": false,
       "botToken": "",
       "channelId": "",
       "useThreads": true,
-      "allowedUserIds": []
+      "allowedUserIds": [],
+      "shareMediaAutoSend": false
     },
     "feishu": {
       "enabled": false,
@@ -57,7 +61,8 @@
       "verificationToken": "",
       "callbackHost": "127.0.0.1",
       "callbackPort": 18082,
-      "allowedOpenIds": []
+      "allowedOpenIds": [],
+      "shareMediaAutoSend": false
     },
     "qqOfficial": {
       "enabled": false,

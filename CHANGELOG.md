@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-31
+
+### Added
+- **QQ Official video attachment forwarding**: Supports forwarding QQ C2C MP4 video attachments (`video/*`, `.mp4`/`.mov`/`.m4v`, up to 500 MiB) to Douyin private chats via streaming download (`downloadQqVideo`) and CDP upload, with `/video <code>` confirmation for mixed captions and sanitized attachment logs.
+- **Full multi-platform bidirectional media parity**:
+  - Added unified `OutboundMedia` in `DouyinGateway` and shared `resolveInboundMedia` / `resolveTargetForExternal` helpers in `BaseAdapter`, plus SSRF-safe external image/video downloaders (`downloadExternalImage`, `downloadExternalVideo`).
+  - Added `shareMediaAutoSend` (default `false`) across **Telegram**, **Discord**, **OneBot v11**, **Feishu**, and **Webhook** so every adapter can forward Douyin shared videos, photo posts, comment images (with HEIC-to-JPEG conversion), and stickers (`msgType=5`).
+  - Enabled outbound image/sticker and MP4 video forwarding to Douyin from **Telegram** (`photo`/`sticker`/`video`/`animation`/`document`), **Discord** (CDN attachments), **OneBot v11** (message segments & CQ codes in both `bridge-client` and `onebot-server` modes), **Feishu** (`image`/`media`/`file` resources), and **Webhook / WS** (`imageBase64`/`videoBase64`/`mediaUrl`).
+  - Unified Bilibili video link progress notifications and media-aware delivery confirmations across all chat adapters.
+
 ## [1.3.1] - 2026-12-31
 
 ### Fixed

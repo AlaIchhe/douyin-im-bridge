@@ -1,9 +1,20 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import path from 'node:path'
 import { type WebSocket, WebSocketServer } from 'ws'
 import type { WebhookAdapterConfig } from '../config.js'
-import type { InboundEvent, SystemAlert } from '../types.js'
+import {
+  downloadExternalImage,
+  downloadExternalVideo,
+  validateOutboundImageBuffer,
+  writeValidatedOutboundVideoBuffer,
+} from '../core/share-media.js'
+import type { FetchLike, InboundEvent, OutboundMedia, SystemAlert } from '../types.js'
 import { BaseAdapter, type BaseAdapterOptions } from './base.js'
+
+const MAX_SEND_JSON_BYTES = 16 * 1024 * 1024
+const MAX_WEBHOOK_INBOUND_INLINE_BYTES = 10 * 1024 * 1024
 
 function readJsonBody(req: IncomingMessage, maxBytes = 256 * 1024): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -50,13 +61,49 @@ function toPublicError(err: unknown): { status: number; code: string } {
  * Universal HTTP REST + Outbound Webhook (HMAC-SHA256) + Bidirectional WebSocket adapter.
  */
 export class WebhookAdapter extends BaseAdapter<WebhookAdapterConfig> {
+  private readonly fetchImpl: FetchLike
   private server: Server | null = null
   private wss: WebSocketServer | null = null
   private readonly clients = new Set<WebSocket>()
   boundPort = 0
 
-  constructor(opts: Omit<BaseAdapterOptions<WebhookAdapterConfig>, 'name'>) {
+  constructor(opts: Omit<BaseAdapterOptions<WebhookAdapterConfig>, 'name'> & { fetchImpl?: FetchLike }) {
     super({ ...opts, name: 'webhook' })
+    this.fetchImpl = opts.fetchImpl || fetch
+  }
+
+  async #parseOutboundMedia(body: Record<string, unknown>): Promise<OutboundMedia | undefined> {
+    if (typeof body.imageBase64 === 'string' && body.imageBase64.trim()) {
+      const buf = Buffer.from(body.imageBase64.trim(), 'base64')
+      const img = validateOutboundImageBuffer(buf, 'wh-img')
+      return { kind: 'image', buffer: img.buffer, mimeType: img.mimeType, fileName: img.name }
+    }
+    if (typeof body.videoBase64 === 'string' && body.videoBase64.trim()) {
+      const buf = Buffer.from(body.videoBase64.trim(), 'base64')
+      const video = await writeValidatedOutboundVideoBuffer(
+        buf,
+        path.join(this.rootConfig.dataDir || './data', 'webhook-media'),
+        'wh-video',
+      )
+      return { kind: 'video', filePath: video.path, cleanup: true }
+    }
+    if (typeof body.mediaUrl === 'string' && body.mediaUrl.trim()) {
+      const kind = body.mediaKind === 'video' ? 'video' : 'image'
+      if (kind === 'video') {
+        const video = await downloadExternalVideo(
+          body.mediaUrl.trim(),
+          path.join(this.rootConfig.dataDir || './data', 'webhook-media'),
+          { fetchImpl: this.fetchImpl, prefix: 'wh-video' },
+        )
+        return { kind: 'video', filePath: video.path, cleanup: true }
+      }
+      const img = await downloadExternalImage(body.mediaUrl.trim(), {
+        fetchImpl: this.fetchImpl,
+        prefix: 'wh-img',
+      })
+      return { kind: 'image', buffer: img.buffer, mimeType: img.mimeType, fileName: img.name }
+    }
+    return undefined
   }
 
   #checkAuth(req: IncomingMessage, urlObj: URL): boolean {
@@ -102,12 +149,14 @@ export class WebhookAdapter extends BaseAdapter<WebhookAdapterConfig> {
           return
         }
         if (req.method === 'POST' && urlObj.pathname === '/send') {
-          const body = await readJsonBody(req)
+          const body = await readJsonBody(req, MAX_SEND_JSON_BYTES)
+          const media = await this.#parseOutboundMedia(body)
           const result = await this.bus.enqueueOutbound({
             uid: typeof body.uid === 'string' ? body.uid : undefined,
             conversationId: typeof body.conversationId === 'string' ? body.conversationId : undefined,
             query: typeof body.query === 'string' ? body.query : undefined,
-            text: String(body.text ?? ''),
+            text: media ? '' : String(body.text ?? ''),
+            media,
             dryRun: Boolean(body.dryRun),
             source: 'webhook-http',
           })
@@ -184,11 +233,13 @@ export class WebhookAdapter extends BaseAdapter<WebhookAdapterConfig> {
         }
         if (msg.type === 'send') {
           try {
+            const media = await this.#parseOutboundMedia(msg)
             const result = await this.bus.enqueueOutbound({
               uid: typeof msg.uid === 'string' ? msg.uid : undefined,
               conversationId: typeof msg.conversationId === 'string' ? msg.conversationId : undefined,
               query: typeof msg.query === 'string' ? msg.query : undefined,
-              text: String(msg.text ?? ''),
+              text: media ? '' : String(msg.text ?? ''),
+              media,
               dryRun: Boolean(msg.dryRun),
               source: 'webhook-ws',
             })
@@ -238,14 +289,31 @@ export class WebhookAdapter extends BaseAdapter<WebhookAdapterConfig> {
       const sig = crypto.createHmac('sha256', this.config.webhookSecret).update(body).digest('hex')
       headers['X-Signature-256'] = `sha256=${sig}`
     }
-    const r = await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) })
+    const r = await this.fetchImpl(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) })
     if (!r.ok) {
       throw new Error(`webhook POST ${r.status}`)
     }
   }
 
   override async onInbound(event: InboundEvent): Promise<void> {
-    const payload = { type: 'message', data: event }
+    let media: Array<{ kind: string; mime: string; fileName: string; size: number; dataBase64?: string }> | undefined
+    if (this.config.shareMediaAutoSend) {
+      const items = await this.resolveInboundMedia(event, this.fetchImpl)
+      if (items.length > 0) {
+        media = items.map((item) => {
+          const bytes = item.buffer ?? (item.path ? fs.readFileSync(item.path) : null)
+          const includeBase64 = Boolean(bytes && bytes.length > 0 && bytes.length <= MAX_WEBHOOK_INBOUND_INLINE_BYTES)
+          return {
+            kind: item.kind,
+            mime: item.mime,
+            fileName: item.fileName,
+            size: item.size,
+            ...(includeBase64 && bytes ? { dataBase64: bytes.toString('base64') } : {}),
+          }
+        })
+      }
+    }
+    const payload = { type: 'message', data: media ? { ...event, media } : event }
     this.#broadcastWs(payload)
     await this.#pushWebhook(payload)
   }
