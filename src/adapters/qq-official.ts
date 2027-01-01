@@ -11,7 +11,7 @@ import {
 import WebSocket, { type RawData } from 'ws'
 import type { QqOfficialAdapterConfig } from '../config.js'
 import { downloadCommentImage, downloadSticker } from '../core/share-media.js'
-import type { FetchLike, InboundEvent, SystemAlert } from '../types.js'
+import type { DownloadedShareMedia, FetchLike, InboundEvent, SystemAlert } from '../types.js'
 import { BaseAdapter, type BaseAdapterOptions } from './base.js'
 
 const QQ_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
@@ -890,12 +890,8 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
     const card = event.shareCard
     if (!card) return
     const { itemId } = card
-    try {
-      const media = card.comment
-        ? await downloadCommentImage(card, path.join(this.rootConfig.dataDir || './data', 'share-media'))
-        : await this.gateway.downloadShareMedia?.(itemId)
-      if (!media || media.files.length === 0) return
-      for (const file of media.files) {
+    const forward = async (media: DownloadedShareMedia | null | undefined) => {
+      for (const file of media?.files ?? []) {
         const kind: QqMediaKind = file.kind === 'video' ? 'video' : file.kind === 'image' ? 'image' : 'file'
         try {
           const sent = await this.sendMediaC2C(this.config.openid, file.path, kind)
@@ -908,6 +904,18 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
           )
         }
       }
+    }
+    // A comment image belongs to the reply, not to the original post.
+    if (card.comment?.imageUrls.length) {
+      try {
+        await forward(await downloadCommentImage(card, path.join(this.rootConfig.dataDir || './data', 'share-media')))
+      } catch {
+        this.log('[adapter:qqOfficial] comment image unavailable, continuing with original post')
+      }
+    }
+    if (!/^\d{10,25}$/.test(itemId)) return
+    try {
+      await forward(await this.gateway.downloadShareMedia?.(itemId))
     } catch (err) {
       this.log(
         `[adapter:qqOfficial] share media resolve failed (${itemId}): ${err instanceof Error ? err.message : String(err)}`,

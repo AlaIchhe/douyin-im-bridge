@@ -737,6 +737,67 @@ describe('Bidirectional Adapters', () => {
     }
   })
 
+  it.each(['video', 'images'] as const)(
+    'forwards the original %s after a QQ comment, even if its own image is invalid',
+    async (kind) => {
+      const { store, bus, gateway, baseCfg } = makeEnv()
+      const itemId = '1234567890123456789'
+      const calls: string[] = []
+      const fileKind = kind === 'images' ? 'image' : 'video'
+      gateway.downloadShareMedia = async (id) => {
+        calls.push(id)
+        return { itemId: id, kind, files: [{ kind: fileKind, path: 'mock', size: 10 }] }
+      }
+      const adapter = new QqOfficialAdapter({
+        config: { ...baseCfg.adapters.qqOfficial, openid: 'me', shareMediaAutoSend: true },
+        rootConfig: baseCfg,
+        bus,
+        store,
+        gateway,
+        log: () => {},
+        fetchImpl: async () => {
+          throw new Error('unexpected network')
+        },
+      })
+      adapter.sendC2C = async () => {
+        calls.push('text')
+        return { id: 'text' }
+      }
+      adapter.sendMediaC2C = async (_openid, _path, mediaKind) => {
+        calls.push(mediaKind)
+        return { id: 'media', fileInfo: 'mock' }
+      }
+      const event = {
+        ownerUid: '100',
+        senderUid: '200',
+        senderName: 'Alice',
+        conversationId: '0:1:100:200',
+        msgId: 'm1',
+        messageType: 105,
+        text: '分享评论',
+      }
+      try {
+        for (const imageUrls of [[], ['https://example.org/not-used']]) {
+          calls.length = 0
+          await adapter.onInbound({
+            ...event,
+            shareCard: { itemId, title: '评论', link: '', comment: { id: 'invalid', imageUrls } },
+          })
+          expect(calls).toEqual(['text', itemId, fileKind])
+          expect(store.lookupMessageLink('qqOfficial', 'media')?.uid).toBe('200')
+        }
+        calls.length = 0
+        await adapter.onInbound({
+          ...event,
+          shareCard: { itemId: '', title: '评论', link: '', comment: { id: '', imageUrls: [] } },
+        })
+        expect(calls).toEqual(['text'])
+      } finally {
+        store.close()
+      }
+    },
+  )
+
   it('QqOfficialAdapter uploads share-card video media and forwards it to QQ C2C', async () => {
     const { store, bus, gateway, baseCfg } = makeEnv()
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-media-test-'))
