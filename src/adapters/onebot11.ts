@@ -4,6 +4,8 @@ import path from 'node:path'
 import WebSocket, { WebSocketServer } from 'ws'
 import type { OneBot11AdapterConfig } from '../config.js'
 import {
+  decodeOutboundFile,
+  downloadExternalFile,
   downloadExternalImage,
   downloadExternalVideo,
   validateOutboundImageBuffer,
@@ -27,37 +29,44 @@ interface OneBotEvent {
   raw_message?: string
   message?: string | OneBotSegment[]
   echo?: string
-  data?: { message_id?: string | number; url?: string; file?: string }
+  data?: { message_id?: string | number; url?: string; file?: string; file_name?: string }
 }
 
 function unescapeCqParam(value: string): string {
   return value.replaceAll('&amp;', '&').replaceAll('&#91;', '[').replaceAll('&#93;', ']').replaceAll('&#44;', ',')
 }
 
-function extractOneBotMedia(
-  message: string | OneBotSegment[] | undefined,
-  rawMessage = '',
-): Array<{ kind: 'image' | 'video'; source: string; isFileId?: boolean }> {
-  const items: Array<{ kind: 'image' | 'video'; source: string; isFileId?: boolean }> = []
+interface OneBotMedia {
+  kind: OutboundMedia['kind']
+  source: string
+  name?: string
+  isFileId?: boolean
+}
+
+function extractOneBotMedia(message: string | OneBotSegment[] | undefined, rawMessage = ''): OneBotMedia[] {
+  const items: OneBotMedia[] = []
   if (Array.isArray(message)) {
     for (const seg of message) {
-      if (seg.type !== 'image' && seg.type !== 'video') continue
+      if (seg.type !== 'image' && seg.type !== 'video' && seg.type !== 'file') continue
       const url = typeof seg.data?.url === 'string' ? seg.data.url.trim() : ''
       const file = typeof seg.data?.file === 'string' ? seg.data.file.trim() : ''
-      const chosen = url || file
-      if (!chosen) continue
+      const fileId = seg.type === 'file' ? String(seg.data?.file_id ?? '').trim() : ''
+      const isSource = /^(?:https?|base64):\/\//i.test(file)
+      const chosen = url || (isSource ? file : fileId || file)
+      if (!chosen && seg.type !== 'file') continue
       items.push({
         kind: seg.type,
+        name: String(seg.data?.name || seg.data?.file_name || (!isSource && file !== fileId ? file : '')),
         source: chosen,
-        isFileId: !url && !/^https?:\/\//i.test(file) && !file.startsWith('base64://'),
+        isFileId: !url && !isSource,
       })
     }
     return items
   }
   const src = typeof message === 'string' && message ? message : rawMessage
-  const cqRe = /\[CQ:(image|video),([^\]]+)\]/g
+  const cqRe = /\[CQ:(image|video|file),([^\]]+)\]/g
   for (const match of src.matchAll(cqRe)) {
-    const kind = match[1] as 'image' | 'video'
+    const kind = match[1]!
     const params = match[2] || ''
     const kv = new Map<string, string>()
     for (const part of params.split(',')) {
@@ -66,15 +75,7 @@ function extractOneBotMedia(
         kv.set(part.slice(0, eq).trim(), unescapeCqParam(part.slice(eq + 1).trim()))
       }
     }
-    const url = kv.get('url') || ''
-    const file = kv.get('file') || ''
-    const chosen = url || file
-    if (!chosen) continue
-    items.push({
-      kind,
-      source: chosen,
-      isFileId: !url && !/^https?:\/\//i.test(file) && !file.startsWith('base64://'),
-    })
+    items.push(...extractOneBotMedia([{ type: kind, data: Object.fromEntries(kv) }]))
   }
   return items
 }
@@ -172,12 +173,16 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
     })
   }
 
-  async #resolveOneBotOutboundMedia(item: {
-    kind: 'image' | 'video'
-    source: string
-    isFileId?: boolean
-  }): Promise<OutboundMedia> {
+  async #resolveOneBotOutboundMedia(item: OneBotMedia): Promise<OutboundMedia> {
     let source = item.source.trim()
+    let name = item.name
+    if (item.kind === 'file' && item.isFileId) {
+      if (!source || this.ws?.readyState !== 1) throw new Error('请提供文件下载地址或 Base64 数据')
+      const info = await this.#callOneBotAction('get_file', { file_id: source })
+      source = info.data?.url?.trim() || ''
+      if (!source) throw new Error('OneBot 未提供文件下载地址')
+      name ||= info.data?.file_name
+    }
     if (item.isFileId && item.kind === 'image' && this.ws?.readyState === 1) {
       try {
         const info = await this.#callOneBotAction('get_image', { file: source })
@@ -189,6 +194,7 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
       }
     }
     if (source.startsWith('base64://')) {
+      if (item.kind === 'file') return decodeOutboundFile(source.slice('base64://'.length), name)
       const buf = Buffer.from(source.slice('base64://'.length), 'base64')
       if (item.kind === 'image') {
         const img = validateOutboundImageBuffer(buf, 'ob-img')
@@ -204,6 +210,7 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
     if (/^http:\/\//i.test(source)) {
       source = source.replace(/^http:\/\//i, 'https://')
     }
+    if (item.kind === 'file') return downloadExternalFile(source, name, { fetchImpl: this.fetchImpl })
     if (item.kind === 'image') {
       const img = await downloadExternalImage(source, { fetchImpl: this.fetchImpl, prefix: 'ob-img' })
       return { kind: 'image', buffer: img.buffer, mimeType: img.mimeType, fileName: img.name }
@@ -254,7 +261,7 @@ export class OneBot11Adapter extends BaseAdapter<OneBot11AdapterConfig> {
         return
       }
       if (mediaItems.length > 1) {
-        await this.#sendBackOneBot(evt, `未发送：请每次只发送单个图片或视频（当前收到 ${mediaItems.length} 个）。`)
+        await this.#sendBackOneBot(evt, `未发送：请每次只发送一个附件（当前收到 ${mediaItems.length} 个）。`)
         return
       }
       const target = this.resolveTargetForExternal({ replyToExternalId: replyId, contextId })

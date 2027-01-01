@@ -5,6 +5,8 @@ import path from 'node:path'
 import { type WebSocket, WebSocketServer } from 'ws'
 import type { WebhookAdapterConfig } from '../config.js'
 import {
+  decodeOutboundFile,
+  downloadExternalFile,
   downloadExternalImage,
   downloadExternalVideo,
   validateOutboundImageBuffer,
@@ -73,6 +75,19 @@ export class WebhookAdapter extends BaseAdapter<WebhookAdapterConfig> {
   }
 
   async #parseOutboundMedia(body: Record<string, unknown>): Promise<OutboundMedia | undefined> {
+    if (body.fileBase64 !== undefined || body.mediaKind === 'file') {
+      const name = typeof body.fileName === 'string' ? body.fileName : undefined
+      if (
+        body.imageBase64 !== undefined ||
+        body.videoBase64 !== undefined ||
+        (body.fileBase64 !== undefined && body.mediaUrl !== undefined)
+      )
+        throw new Error('conflicting attachments')
+      if (typeof body.fileBase64 === 'string') return decodeOutboundFile(body.fileBase64.trim(), name)
+      if (typeof body.mediaUrl === 'string')
+        return downloadExternalFile(body.mediaUrl.trim(), name, { fetchImpl: this.fetchImpl })
+      throw new Error('missing file')
+    }
     if (typeof body.imageBase64 === 'string' && body.imageBase64.trim()) {
       const buf = Buffer.from(body.imageBase64.trim(), 'base64')
       const img = validateOutboundImageBuffer(buf, 'wh-img')

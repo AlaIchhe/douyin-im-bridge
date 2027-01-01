@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import WebSocket from 'ws'
 import type { DiscordAdapterConfig } from '../config.js'
-import { downloadExternalImage, downloadExternalVideo } from '../core/share-media.js'
+import { downloadExternalFile, downloadExternalImage, downloadExternalVideo } from '../core/share-media.js'
 import type { FetchLike, InboundEvent, OutboundMedia, SystemAlert } from '../types.js'
 import { BaseAdapter, type BaseAdapterOptions, formatOutboundConfirmation, isBilibiliVideoLinkText } from './base.js'
 
@@ -193,81 +193,85 @@ export class DiscordAdapter extends BaseAdapter<DiscordAdapterConfig> {
         const name = String(a.filename || '')
         return !isVideoAtt(a) && (/^image\//i.test(ct) || /\.(?:png|jpe?g|gif|webp)$/i.test(name))
       }
-      const mediaAtts = msg.attachments.filter((a) => (isVideoAtt(a) || isImageAtt(a)) && a.url?.trim())
-      if (mediaAtts.length > 0) {
-        if (text.startsWith('/')) {
-          await this.apiCall('POST', `/channels/${channelId}/messages`, {
-            content: '未发送：请将指令和媒体分开发送。',
-            message_reference: { message_id: msg.id },
-          })
-          return
-        }
-        if (mediaAtts.length > 1) {
-          await this.apiCall('POST', `/channels/${channelId}/messages`, {
-            content: `未发送：请每次只发送单个图片或视频（当前收到 ${mediaAtts.length} 个附件）。`,
-            message_reference: { message_id: msg.id },
-          })
-          return
-        }
-        const target = this.resolveTargetForExternal({ replyToExternalId: replyId, topicId, contextId: channelId })
-        if (!target) {
-          await this.apiCall('POST', `/channels/${channelId}/messages`, {
-            content: '未找到对应好友，请先 /chat <好友> 或在好友线程/引用回复中发送媒体。',
-            message_reference: { message_id: msg.id },
-          })
-          return
-        }
-        const att = mediaAtts[0]!
-        const isVideo = isVideoAtt(att)
-        if (isVideo) {
-          await this.apiCall('POST', `/channels/${channelId}/messages`, {
-            content: '🎬 收到视频，正在下载并上传，请稍候…',
-            message_reference: { message_id: msg.id },
-          }).catch(() => {})
-        }
-        try {
-          let media: OutboundMedia
-          if (isVideo) {
-            const video = await downloadExternalVideo(
-              att.url!.trim(),
-              path.join(this.rootConfig.dataDir || './data', 'discord-media'),
-              {
-                fetchImpl: this.fetchImpl,
-                allowedUrl: isAllowedDiscordAttachmentUrl,
-                prefix: 'discord-video',
-              },
-            )
-            media = { kind: 'video', filePath: video.path, cleanup: true }
-          } else {
-            const img = await downloadExternalImage(att.url!.trim(), {
-              fetchImpl: this.fetchImpl,
-              allowedUrl: isAllowedDiscordAttachmentUrl,
-              prefix: 'discord-img',
-            })
-            media = { kind: 'image', buffer: img.buffer, mimeType: img.mimeType, fileName: img.name }
-          }
-          const res = await this.bus.enqueueOutbound({
-            uid: target.uid,
-            conversationId: target.conversationId,
-            text: '',
-            media,
-            source: this.name,
-          })
-          if (!isThreadMapped || text) {
-            const note = text ? '（附带文字未随媒体发送）' : ''
-            await this.apiCall('POST', `/channels/${channelId}/messages`, {
-              content: `${formatOutboundConfirmation(res)}${note}`,
-              message_reference: { message_id: msg.id },
-            })
-          }
-        } catch (err) {
-          await this.apiCall('POST', `/channels/${channelId}/messages`, {
-            content: `❌ 发送失败：${err instanceof Error ? err.message : String(err)}`,
-            message_reference: { message_id: msg.id },
-          })
-        }
+      const mediaAtts = msg.attachments
+      if (text.startsWith('/')) {
+        await this.apiCall('POST', `/channels/${channelId}/messages`, {
+          content: '未发送：请将指令和媒体分开发送。',
+          message_reference: { message_id: msg.id },
+        })
         return
       }
+      if (mediaAtts.length > 1) {
+        await this.apiCall('POST', `/channels/${channelId}/messages`, {
+          content: `未发送：请每次只发送一个附件（当前收到 ${mediaAtts.length} 个附件）。`,
+          message_reference: { message_id: msg.id },
+        })
+        return
+      }
+      const target = this.resolveTargetForExternal({ replyToExternalId: replyId, topicId, contextId: channelId })
+      if (!target) {
+        await this.apiCall('POST', `/channels/${channelId}/messages`, {
+          content: '未找到对应好友，请先 /chat <好友> 或在好友线程/引用回复中发送媒体。',
+          message_reference: { message_id: msg.id },
+        })
+        return
+      }
+      const att = mediaAtts[0]!
+      const isVideo = isVideoAtt(att)
+      if (isVideo) {
+        await this.apiCall('POST', `/channels/${channelId}/messages`, {
+          content: '🎬 收到视频，正在下载并上传，请稍候…',
+          message_reference: { message_id: msg.id },
+        }).catch(() => {})
+      }
+      try {
+        let media: OutboundMedia
+        if (!att.url?.trim()) throw new Error('Discord 未提供附件下载地址')
+        if (!isVideo && !isImageAtt(att)) {
+          media = await downloadExternalFile(att.url.trim(), att.filename, {
+            fetchImpl: this.fetchImpl,
+            allowedUrl: isAllowedDiscordAttachmentUrl,
+          })
+        } else if (isVideo) {
+          const video = await downloadExternalVideo(
+            att.url.trim(),
+            path.join(this.rootConfig.dataDir || './data', 'discord-media'),
+            {
+              fetchImpl: this.fetchImpl,
+              allowedUrl: isAllowedDiscordAttachmentUrl,
+              prefix: 'discord-video',
+            },
+          )
+          media = { kind: 'video', filePath: video.path, cleanup: true }
+        } else {
+          const img = await downloadExternalImage(att.url.trim(), {
+            fetchImpl: this.fetchImpl,
+            allowedUrl: isAllowedDiscordAttachmentUrl,
+            prefix: 'discord-img',
+          })
+          media = { kind: 'image', buffer: img.buffer, mimeType: img.mimeType, fileName: img.name }
+        }
+        const res = await this.bus.enqueueOutbound({
+          uid: target.uid,
+          conversationId: target.conversationId,
+          text: '',
+          media,
+          source: this.name,
+        })
+        if (!isThreadMapped || text) {
+          const note = text ? '（附带文字未随媒体发送）' : ''
+          await this.apiCall('POST', `/channels/${channelId}/messages`, {
+            content: `${formatOutboundConfirmation(res)}${note}`,
+            message_reference: { message_id: msg.id },
+          })
+        }
+      } catch (err) {
+        await this.apiCall('POST', `/channels/${channelId}/messages`, {
+          content: `❌ 发送失败：${err instanceof Error ? err.message : String(err)}`,
+          message_reference: { message_id: msg.id },
+        })
+      }
+      return
     }
 
     if (!text) return

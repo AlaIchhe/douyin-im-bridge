@@ -11,8 +11,15 @@ import { TelegramAdapter } from '../src/adapters/telegram.js'
 import { WebhookAdapter } from '../src/adapters/webhook.js'
 import { parseConfig } from '../src/config.js'
 import { MessageBus } from '../src/core/bus.js'
-import { downloadQqImage, downloadQqVideo } from '../src/core/share-media.js'
+import {
+  decodeOutboundFile,
+  downloadExternalFile,
+  downloadQqFile,
+  downloadQqImage,
+  downloadQqVideo,
+} from '../src/core/share-media.js'
 import { BridgeStore } from '../src/core/store.js'
+import { matchesFileReceipt } from '../src/core/web-driver.js'
 import type { FetchLike, GatewayLike, OutboundRequest } from '../src/types.js'
 
 function makeEnv() {
@@ -143,6 +150,82 @@ describe('Bidirectional Adapters', () => {
       }),
     ).rejects.toThrow()
     expect(requests).toBe(1)
+  })
+
+  it('routes QQ file events without treating them as images and confirms captions only once', async () => {
+    const { store, bus, gateway, baseCfg, sent } = makeEnv()
+    const replies: string[] = []
+    const adapter = new QqOfficialAdapter({
+      config: { ...baseCfg.adapters.qqOfficial, openid: 'me' },
+      rootConfig: baseCfg,
+      bus,
+      store,
+      gateway,
+      log: () => {},
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('getAppAccessToken')) return Response.json({ access_token: 'mock', expires_in: 600 })
+        replies.push(JSON.parse(String(init?.body)).content)
+        return Response.json({ id: 'ok' })
+      },
+    })
+    const file = { content_type: 'file', filename: '文档.pdf', url: 'https://multimedia.nt.qq.com.cn/file' }
+    const evt = { author: { user_openid: 'me' }, attachments: [file] }
+    try {
+      store.setKv('focus:qqOfficial:me', '200')
+      await adapter.handleC2CEvent({ ...evt, id: '1' })
+      expect(sent[0]).toMatchObject({
+        uid: '200',
+        source: 'qqOfficial',
+        qqFile: { url: file.url, name: file.filename },
+      })
+      await adapter.handleC2CEvent({ ...evt, id: '2', content: '说明' })
+      expect(sent).toHaveLength(1)
+      const content = replies.at(-1)?.split('\n').at(-1)
+      expect(content).toMatch(/^\/file [0-9a-f]{8}$/)
+      for (const id of ['3', '4']) await adapter.handleC2CEvent({ author: evt.author, id, content })
+      expect(sent[1]).toEqual(sent[0])
+      await adapter.handleC2CEvent({ ...evt, id: '5', attachments: [{ content_type: 'file' }] })
+      expect(replies.at(-1)).toContain('文件下载地址')
+      await adapter.handleC2CEvent({ ...evt, id: '6', attachments: [file, file] })
+      expect(sent).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('rejects private file URLs, invalid names, malformed data and off-platform redirects', async () => {
+    for (const value of ['', 'a', 'abcd!', 'Zg===', 'Zg=']) expect(() => decodeOutboundFile(value, 'a.txt')).toThrow()
+    expect(() => decodeOutboundFile('YWJj', '../a.txt')).toThrow()
+    let calls = 0
+    const fetchImpl = async () => {
+      calls++
+      return Response.redirect('https://example.org/token')
+    }
+    await expect(downloadExternalFile('https://127.0.0.1/file', 'a.txt', { fetchImpl })).rejects.toThrow()
+    expect(calls).toBe(0)
+    await expect(
+      downloadExternalFile('https://open.feishu.cn/file', 'a.txt', {
+        fetchImpl,
+        headers: { Authorization: 'test' },
+        allowedUrl: () => true,
+      }),
+    ).rejects.toThrow()
+    expect(calls).toBe(1)
+  })
+
+  it('bounds QQ downloads and requires matching file metadata for delivery', async () => {
+    const file = { url: 'https://file.qqbot.qq.com/test', name: '示例.txt' }
+    const fetchFile = async () => new Response('abc')
+    expect(await downloadQqFile(file, fetchFile)).toMatchObject({ name: file.name, buffer: Buffer.from('abc') })
+    await expect(downloadQqFile({ ...file, name: '../test' }, fetchFile)).rejects.toThrow()
+    await expect(downloadQqFile(file, async () => Response.redirect('https://example.org'))).rejects.toThrow()
+    await expect(
+      downloadQqFile(file, async () => new Response('abc', { headers: { 'content-length': '30000000' } })),
+    ).rejects.toThrow()
+    expect(matchesFileReceipt(JSON.stringify({ text: file.name }), file.name, 3)).toBe(false)
+    const receipt = JSON.stringify({ file_name: file.name, file_size: 3 })
+    expect(matchesFileReceipt(receipt, file.name, 3)).toBe(true)
+    expect(matchesFileReceipt(receipt, file.name, 4)).toBe(false)
   })
 
   it('routes QQ video attachments, requires /video confirmation for mixed captions, and validates downloadQqVideo', async () => {
@@ -766,10 +849,13 @@ describe('Bidirectional Adapters', () => {
         const u = String(url)
         if (u.includes('/file/botfake-tg-token/photos/1.gif')) return new Response(gif)
         if (u.includes('/file/botfake-tg-token/videos/1.mp4')) return new Response(mp4)
+        if (u.includes('/file/botfake-tg-token/documents/1.txt')) return new Response('abc')
         const method = u.split('/').at(-1) || ''
         calledMethods.push(method)
         if (method === 'getFile') {
-          const filePath = calledMethods.filter((m) => m === 'getFile').length === 1 ? 'photos/1.gif' : 'videos/1.mp4'
+          const filePath = ['photos/1.gif', 'videos/1.mp4', 'documents/1.txt'][
+            calledMethods.filter((m) => m === 'getFile').length - 1
+          ]
           return Response.json({ ok: true, result: { file_path: filePath } })
         }
         return Response.json({ ok: true, result: { message_id: calledMethods.length + 100 } })
@@ -806,7 +892,14 @@ describe('Bidirectional Adapters', () => {
         from: { id: 99 },
         video: { file_id: 'video-1', mime_type: 'video/mp4' },
       })
-      expect(sent).toHaveLength(2)
+      await adapter.handleUpdateMessage({
+        message_id: 203,
+        chat: { id: -1001234 },
+        from: { id: 99 },
+        document: { file_id: 'doc-1', file_name: '笔记.txt' },
+      })
+      expect(sent).toHaveLength(3)
+      expect(sent[2]?.media).toMatchObject({ kind: 'file', fileName: '笔记.txt', buffer: Buffer.from('abc') })
       expect(sent[0]?.media).toMatchObject({ kind: 'image', mimeType: 'image/gif' })
       expect(sent[1]?.media).toMatchObject({ kind: 'video', cleanup: true })
       if (sent[1]?.media?.filePath) fs.rmSync(sent[1].media.filePath, { force: true })
@@ -851,6 +944,7 @@ describe('Bidirectional Adapters', () => {
         const u = String(url)
         if (u === 'https://cdn.discordapp.com/attachments/1/a.gif') return new Response(gif)
         if (u === 'https://cdn.discordapp.com/attachments/1/v.mp4') return new Response(mp4)
+        if (u === 'https://cdn.discordapp.com/attachments/1/test.txt') return new Response('abc')
         if (init?.body instanceof FormData) multipartUploads++
         return Response.json({ id: `dc-msg-${multipartUploads + 1}` })
       },
@@ -886,7 +980,12 @@ describe('Bidirectional Adapters', () => {
         author: { id: 'u1' },
         attachments: [{ url: 'https://cdn.discordapp.com/attachments/1/v.mp4', content_type: 'video/mp4' }],
       })
-      expect(sent).toHaveLength(2)
+      const att = { url: 'https://cdn.discordapp.com/attachments/1/test.txt', filename: 'test.txt' }
+      const event = { channel_id: 'chan-1', author: { id: 'u1' } }
+      await adapter.handleDiscordMessage({ ...event, id: 'dm-3', attachments: [att, att] })
+      await adapter.handleDiscordMessage({ ...event, id: 'dm-4', attachments: [att] })
+      expect(sent).toHaveLength(3)
+      expect(sent[2]?.media).toMatchObject({ kind: 'file', fileName: 'test.txt', buffer: Buffer.from('abc') })
       expect(sent[0]?.media).toMatchObject({ kind: 'image', mimeType: 'image/gif' })
       expect(sent[1]?.media).toMatchObject({ kind: 'video', cleanup: true })
       if (sent[1]?.media?.filePath) fs.rmSync(sent[1].media.filePath, { force: true })
@@ -936,6 +1035,11 @@ describe('Bidirectional Adapters', () => {
         if (u.endsWith('/im/v1/images')) return Response.json({ code: 0, data: { image_key: 'ik-1' } })
         if (u.includes('/resources/img_key_1')) return new Response(gif)
         if (u.includes('/resources/vid_key_1')) return new Response(mp4)
+        if (
+          u.includes('/resources/doc_key_1?type=file') &&
+          new Headers(init?.headers).get('Authorization') === 'Bearer tok'
+        )
+          return new Response('abc')
         if (u.includes('/im/v1/messages')) {
           const body = JSON.parse(String(init?.body || '{}')) as { msg_type?: string }
           if (body.msg_type) sentMsgTypes.push(body.msg_type)
@@ -981,7 +1085,17 @@ describe('Bidirectional Adapters', () => {
           content: JSON.stringify({ file_key: 'vid_key_1' }),
         },
       })
-      expect(sent).toHaveLength(2)
+      await adapter.handleFeishuEvent({
+        sender: { sender_id: { open_id: 'ou_1' } },
+        message: {
+          message_id: 'om_3',
+          chat_id: 'chat_1',
+          message_type: 'file',
+          content: JSON.stringify({ file_key: 'doc_key_1', file_name: 'a.txt' }),
+        },
+      })
+      expect(sent).toHaveLength(3)
+      expect(sent[2]?.media).toMatchObject({ kind: 'file', fileName: 'a.txt', buffer: Buffer.from('abc') })
       expect(sent[0]?.media).toMatchObject({ kind: 'image', mimeType: 'image/gif' })
       expect(sent[1]?.media).toMatchObject({ kind: 'video', cleanup: true })
       if (sent[1]?.media?.filePath) fs.rmSync(sent[1].media.filePath, { force: true })
@@ -1045,6 +1159,16 @@ describe('Bidirectional Adapters', () => {
       )
       const ack = await ackPromise
       expect(ack.status).toBe('ok')
+      for (const message of [
+        '[CQ:file,file=base64://YWJj,name=a.txt]',
+        [{ type: 'file', data: { file: 'base64://YWJj', name: 'a.txt' } }],
+      ]) {
+        const reply = new Promise<string>((resolve) =>
+          ws.once('message', (raw) => resolve(JSON.parse(raw.toString()).status)),
+        )
+        ws.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: '200', message }, echo: 'file' }))
+        expect(await reply).toBe('ok')
+      }
       ws.close()
 
       await wh.start()
@@ -1054,10 +1178,19 @@ describe('Bidirectional Adapters', () => {
         body: JSON.stringify({ uid: '200', videoBase64: mp4.toString('base64') }),
       })
       expect(r.status).toBe(200)
-      expect(sent).toHaveLength(2)
+      const fileResponse = await fetch(`http://127.0.0.1:${wh.boundPort}/send`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer tok-media', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: '200', fileBase64: 'YWJj', fileName: 'a.txt', dryRun: true }),
+      })
+      expect(fileResponse.status).toBe(200)
+      expect(sent).toHaveLength(5)
+      for (const i of [1, 2, 4])
+        expect(sent[i]?.media).toMatchObject({ kind: 'file', fileName: 'a.txt', buffer: Buffer.from('abc') })
+      expect(sent[4]?.dryRun).toBe(true)
       expect(sent[0]?.media).toMatchObject({ kind: 'image', mimeType: 'image/gif' })
-      expect(sent[1]?.media).toMatchObject({ kind: 'video', cleanup: true })
-      if (sent[1]?.media?.filePath) fs.rmSync(sent[1].media.filePath, { force: true })
+      expect(sent[3]?.media).toMatchObject({ kind: 'video', cleanup: true })
+      if (sent[3]?.media?.filePath) fs.rmSync(sent[3].media.filePath, { force: true })
     } finally {
       await ob.stop()
       await wh.stop()

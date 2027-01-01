@@ -25,6 +25,7 @@ export function isBilibiliVideoLinkText(text: string): boolean {
 }
 
 export function formatOutboundConfirmation(result: OutboundResult): string {
+  if (result.mediaKind === 'file') return `✅ 已发送文件给 ${result.nickname}`
   if (result.mediaKind === 'video') return `✅ 已发送视频给 ${result.nickname}`
   if (result.mediaKind === 'image') return `✅ 已发送图片给 ${result.nickname}`
   return `✅ 已回复 ${result.nickname}`

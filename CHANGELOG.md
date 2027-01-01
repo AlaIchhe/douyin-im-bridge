@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2027-01-01
+
+### Added
+- Forward ordinary files to Douyin private chats from QQ Official, Telegram, Discord, Feishu, OneBot v11 and Webhook/WS. The bridge accepts one nonempty file up to 25 MiB, subject to platform limits.
+- OneBot supports `file` segments and CQ codes. Webhook/WS accepts `fileBase64` or `mediaKind: "file"` with `mediaUrl` and an optional `fileName`.
+- Check filenames, download sources, recipient, draft and upload preview before sending. File delivery confirmation checks new outgoing history for matching file metadata. Check Douyin history before retrying an unconfirmed upload.
+
+### Fixed
+- QQ Official no longer treats generic `file` attachments as missing images. Mixed captions require a one-time `/file <code>` confirmation.
+
 ## [1.4.0] - 2026-12-31
 
 ### Added

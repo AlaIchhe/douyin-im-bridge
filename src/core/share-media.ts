@@ -244,11 +244,11 @@ async function fetchLimited(
   timeoutMs: number,
   headers: Record<string, string>,
   fetchImpl: FetchLike = fetch,
-  allowed = isAllowedDouyinMediaUrl,
+  allowed: (url: string) => boolean | Promise<boolean> = isAllowedDouyinMediaUrl,
 ): Promise<{ buffer: Buffer; contentType: string }> {
   let currentUrl = initialUrl
   for (let redirect = 0; redirect <= 4; redirect++) {
-    if (!allowed(currentUrl)) {
+    if (!(await allowed(currentUrl))) {
       throw new Error('blocked media URL')
     }
     const response = await fetchImpl(currentUrl, {
@@ -258,6 +258,7 @@ async function fetchLimited(
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (REDIRECT_STATUSES.has(response.status)) {
+      await response.body?.cancel().catch(() => {})
       const location = response.headers.get('location')
       if (!location) throw new Error(`redirect without location (${response.status})`)
       currentUrl = new URL(location, currentUrl).toString()
@@ -566,6 +567,75 @@ export async function downloadExternalVideo(
     await fsp.rm(tempPath, { force: true }).catch(() => {})
     throw err
   }
+}
+
+export const MAX_FILE_BYTES = 25 * 1024 * 1024
+
+function validateFileName(name?: string) {
+  const fileName = name?.trim() || 'attachment.bin'
+  if (
+    fileName === '.' ||
+    fileName === '..' ||
+    /[\\/:*?"<>|\p{Cc}\p{Cf}]/u.test(fileName) ||
+    Buffer.byteLength(fileName) > 255
+  ) {
+    throw new Error('文件名无效')
+  }
+  return fileName
+}
+
+export function outboundFile(buffer: Buffer, name?: string) {
+  if (!buffer.length || buffer.length > MAX_FILE_BYTES) throw new Error('文件须非空且不超过 25MB')
+  return { kind: 'file' as const, buffer, fileName: validateFileName(name), mimeType: 'application/octet-stream' }
+}
+
+export function decodeOutboundFile(encoded: string, name?: string) {
+  if (
+    encoded.length > Math.ceil(MAX_FILE_BYTES / 3) * 4 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ||
+    encoded.length % 4 === 1 ||
+    (encoded.endsWith('=') && encoded.length % 4 !== 0)
+  )
+    throw new Error('文件 Base64 无效或超过 25MB')
+  const buffer = Buffer.from(encoded, 'base64')
+  if (buffer.toString('base64').replace(/=+$/, '') !== encoded.replace(/=+$/, '')) throw new Error('文件 Base64 无效')
+  return outboundFile(buffer, name)
+}
+
+export async function downloadExternalFile(
+  raw: string,
+  name: string | undefined,
+  {
+    fetchImpl = fetch,
+    headers = {},
+    allowedUrl,
+  }: { fetchImpl?: FetchLike; headers?: Record<string, string>; allowedUrl?: (url: string) => boolean } = {},
+) {
+  const fileName = validateFileName(name)
+  const url = raw.startsWith('//') ? `https:${raw}` : raw
+  const { buffer, contentType } = await fetchLimited(
+    url,
+    MAX_FILE_BYTES,
+    60000,
+    headers,
+    fetchImpl,
+    async (current) => {
+      await assertSafePublicMediaUrl(current, { allowedUrl, lookupHost: defaultDnsLookup })
+      return !Object.keys(headers).length || new URL(current).origin === new URL(url).origin
+    },
+  ).catch(() => {
+    throw new Error('文件下载失败，请检查地址和 25MB 大小限制')
+  })
+  if (/^text\/html/i.test(contentType) && !/\.html?$/i.test(fileName)) throw new Error('文件下载失败')
+  return outboundFile(buffer, fileName)
+}
+
+export async function downloadQqFile({ url: raw, name }: { url: string; name?: string }, fetchImpl: FetchLike = fetch) {
+  const url = raw.replace(/^http:\/\//i, 'https://')
+  const file = await downloadExternalFile(url, name, { fetchImpl, allowedUrl: isQqMediaUrl }).catch((err) => {
+    throw new Error(err instanceof Error && err.message === '文件名无效' ? 'QQ 文件名无效' : 'QQ 文件下载失败')
+  })
+  return { buffer: file.buffer, name: file.fileName, mimeType: file.mimeType }
 }
 
 export async function downloadQqImage(raw: string, fetchImpl: FetchLike = fetch) {

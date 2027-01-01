@@ -38,6 +38,13 @@ Enable one or more adapters simultaneously by setting `"enabled": true`:
 - **`feishu`**: App ID/Secret + `receiveId` + local HTTP callback server (`im.message.receive_v1`).
 - **`qqOfficial`**: Official QQ Bot AppID/Secret + `openid` with WebSocket Gateway inbound (`wsEnabled: true`, default `GROUP_AND_C2C` intent `1 << 25`) and optional HTTP C2C callback server (`callbackPort`). Set `shareMediaAutoSend: true` to resolve Douyin share cards (videos and 图文) through the logged-in Chromium CDP session and forward the downloaded media to the QQ C2C chat; files at or above 5MB use the official QQ Bot SDK chunked upload, and files over QQ's per-type size limits are skipped after sending the title/link.
 
+### Sending files to Douyin
+
+Send one nonempty file at a time (up to 25 MiB, subject to platform limits). Use `/chat` or reply to a mapped message before sending a Telegram document, Discord attachment, Feishu file, QQ file or OneBot file. The bridge uses the supplied filename or `attachment.bin` when missing. Captions are not forwarded. Check Douyin history before retrying an unconfirmed upload.
+
+- OneBot `send_private_msg`: `[{"type":"file","data":{"name":"notes.txt","file":"base64://YWJj"}}]` or `[CQ:file,name=notes.txt,url=https://example.org/notes.txt]`. In bridge-client mode, file IDs require `get_file` to return a download URL.
+- Webhook `/send` or WebSocket send payload: `{"uid":"200","fileName":"notes.txt","fileBase64":"YWJj","dryRun":true}`. For larger files replace `fileBase64` with `"mediaKind":"file","mediaUrl":"https://example.org/notes.txt"`. HTTP JSON bodies are limited to 16 MiB including Base64 overhead. URLs must be public HTTPS; local paths are not supported.
+
 ## `plugins`
 
 - **`dailySpark`**: `windowStart` / `windowEnd` (`HH:MM`, local timezone via `timezoneOffsetHours`), `defaultMessage`, `minJitterMs`, `maxJitterMs`, `friends: [{ uid, message }]`. Can also be toggled and edited live via `/spark` commands.

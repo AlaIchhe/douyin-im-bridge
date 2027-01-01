@@ -102,7 +102,8 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
   private readonly msgSeqMap = new Map<string, number>()
   private readonly lastInboundByOpenid = new Map<string, PassiveReplySlot>()
   private pendingMedia?: {
-    kind: 'image' | 'video'
+    kind: QqMediaKind
+    fileName?: string
     code: string
     uid: string
     conversationId?: string
@@ -655,6 +656,35 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
     await this.sendC2C(sender, reply, id)
   }
 
+  async #sendFile(
+    sender: string,
+    id: string,
+    uid: string,
+    url: string,
+    name?: string,
+    conversationId?: string,
+  ): Promise<void> {
+    let reply: string
+    try {
+      const result = await this.bus.enqueueOutbound({
+        uid,
+        conversationId,
+        text: '',
+        qqFile: { url, name },
+        source: this.name,
+      })
+      reply = result.ok ? `✅ 已发送文件给 ${result.nickname}` : '文件发送未确认，请查看抖音记录。'
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : ''
+      if (reason === 'QQ 文件名无效') reply = '未发送：请简化文件名后重试。'
+      else if (reason === 'QQ 文件下载失败')
+        reply = '未发送：文件下载失败，请检查 QQ 链接是否有效，文件须非空且不超过 25MB。'
+      else if (reason.includes('draft')) reply = '未发送：抖音输入框有草稿，请先处理草稿。'
+      else reply = '文件发送未确认，请先查看抖音记录，避免重复发送。'
+    }
+    await this.sendC2C(sender, reply, id)
+  }
+
   async handleC2CEvent(evt: QqC2CEvent): Promise<void> {
     const sender = evt.author?.user_openid || evt.author?.id || ''
     if (this.config.openid && sender !== this.config.openid) return
@@ -662,7 +692,7 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
       this.#recordInboundSlot(sender, evt.id)
     }
     const text = String(evt.content || '').trim()
-    if (!evt.attachments?.length && /^\/(?:image|video)\b/i.test(text)) {
+    if (!evt.attachments?.length && /^\/(?:image|video|file)\b/i.test(text)) {
       if (!sender || !this.config.openid || !evt.id) return
       const pending = this.pendingMedia
       const expectedCmd = pending ? `/${pending.kind} ${pending.code}` : ''
@@ -676,7 +706,9 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
         return
       }
       this.pendingMedia = undefined
-      if (pending.kind === 'video') {
+      if (pending.kind === 'file') {
+        await this.#sendFile(sender, evt.id, pending.uid, pending.url, pending.fileName, pending.conversationId)
+      } else if (pending.kind === 'video') {
         await this.#sendVideo(sender, evt.id, pending.uid, pending.url, pending.conversationId)
       } else {
         await this.#sendImage(sender, evt.id, pending.uid, pending.url, pending.conversationId)
@@ -692,27 +724,43 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
         const name = String(f.filename || '').trim()
         return (
           /^video(?:\/|$)/i.test(ct) ||
-          ((!ct || /^application\/octet-stream/i.test(ct)) && /\.(?:mp4|mov|m4v)$/i.test(name))
+          ((!ct || /^(?:file$|application\/octet-stream)/i.test(ct)) && /\.(?:mp4|mov|m4v)$/i.test(name))
         )
       }
       const videoFiles = evt.attachments.filter(isVideoAtt)
+      const fileFiles = evt.attachments.filter((f) => {
+        const type = f.content_type?.trim() || ''
+        if (isVideoAtt(f) || /^image(?:\/|$)/i.test(type)) return false
+        if (/^file$/i.test(type)) return true
+        if (!type || /^application\/octet-stream/i.test(type))
+          return !!f.filename && !/\.(?:jpe?g|png|gif|webp)$/i.test(f.filename)
+        return /^(?:application|text)\//i.test(type)
+      })
       const imageFiles = evt.attachments.filter(
         (f) =>
-          !isVideoAtt(f) && (!f.content_type || /^(image(?:\/|$)|application\/octet-stream)/i.test(f.content_type)),
+          !isVideoAtt(f) &&
+          !fileFiles.includes(f) &&
+          (!f.content_type || /^(image(?:\/|$)|application\/octet-stream)/i.test(f.content_type)),
       )
-      const videoUrls = [...new Set(videoFiles.map((f) => f.url?.trim()).filter((u): u is string => !!u))]
-      const imageUrls = [...new Set(imageFiles.map((f) => f.url?.trim()).filter((u): u is string => !!u))]
+      if (fileFiles.length && evt.attachments.length !== 1) {
+        await this.sendC2C(sender, '未发送：请一次单独发送一个文件。', evt.id)
+        return
+      }
       const caption = text.replace(/[\u200b\ufeff\u200e\u200f]/g, '').trim()
       const types = evt.attachments.map((f) => String(f.content_type || 'none').slice(0, 32))
       const isVideo = videoFiles.length > 0 && imageFiles.length === 0
-      const kind: 'image' | 'video' = isVideo ? 'video' : 'image'
-      const files = isVideo ? videoFiles : imageFiles
-      const urls = isVideo ? videoUrls : imageUrls
+      const kind: QqMediaKind = fileFiles.length ? 'file' : isVideo ? 'video' : 'image'
+      const files = kind === 'file' ? fileFiles : isVideo ? videoFiles : imageFiles
+      const fileName = files[0]?.filename
+      const urls = [...new Set(files.map((f) => f.url?.trim()).filter((u): u is string => !!u))]
+      const noun = kind === 'file' ? '文件' : isVideo ? '视频' : '图片'
       const mixed =
         !!caption &&
-        !(isVideo
-          ? /^\[(视频|短视频)\]$/i.test(caption)
-          : /^\[(图片|表情|动画表情|表情包|动态表情|GIF|动图|QQ表情)\]$/i.test(caption))
+        !(kind === 'file'
+          ? caption === '[文件]'
+          : isVideo
+            ? /^\[(视频|短视频)\]$/i.test(caption)
+            : /^\[(图片|表情|动画表情|表情包|动态表情|GIF|动图|QQ表情)\]$/i.test(caption))
       this.log(
         `[adapter:qqOfficial] media kind=${kind} attachments=${evt.attachments.length} types=${types.join(',')} urls=${urls.length} mixed=${mixed}`,
       )
@@ -724,36 +772,28 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
       if (!url || urls.length !== 1 || files.some((f) => !f.url?.trim())) {
         await this.sendC2C(
           sender,
-          isVideo
-            ? urls.length > 1
-              ? `未发送：QQ 返回了 ${urls.length} 个视频，请只选一个。`
-              : '未发送：QQ 未提供可用的视频地址（QQ 官方机器人可能未对该视频下发下载链接）。'
-            : urls.length > 1
-              ? `未发送：QQ 返回了 ${urls.length} 张图片，请只选一张。`
-              : '未发送：QQ 未提供可用的图片地址，请将表情保存为图片后发送。',
+          kind === 'file'
+            ? '未发送：QQ 未提供可用的文件下载地址。'
+            : isVideo
+              ? urls.length > 1
+                ? `未发送：QQ 返回了 ${urls.length} 个视频，请只选一个。`
+                : '未发送：QQ 未提供可用的视频地址（QQ 官方机器人可能未对该视频下发下载链接）。'
+              : urls.length > 1
+                ? `未发送：QQ 返回了 ${urls.length} 张图片，请只选一张。`
+                : '未发送：QQ 未提供可用的图片地址，请将表情保存为图片后发送。',
           evt.id,
         )
         return
       }
       if (caption.startsWith('/')) {
-        await this.sendC2C(
-          sender,
-          isVideo ? '未发送：请将指令和视频分开发送。' : '未发送：请将指令和图片分开发送。',
-          evt.id,
-        )
+        await this.sendC2C(sender, `未发送：请将指令和${noun}分开发送。`, evt.id)
         return
       }
       const ref = evt.message_reference?.message_id
       const link = ref ? this.store.lookupMessageLink(this.name, ref) : null
       const uid = evt.message_reference ? link?.uid : this.commands.getFocusedUid(sender)
       if (!uid) {
-        await this.sendC2C(
-          sender,
-          isVideo
-            ? '未找到对应好友，请先 /chat <好友>，再单独发送视频。'
-            : '未找到对应好友，请先 /chat <好友>，再单独发送表情。',
-          evt.id,
-        )
+        await this.sendC2C(sender, `未找到对应好友，请先 /chat <好友>，再单独发送${noun}。`, evt.id)
         return
       }
       if (mixed || files.length !== evt.attachments.length) {
@@ -761,6 +801,7 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
         const label = this.gateway.formatPeerLabel?.(uid) || uid
         this.pendingMedia = {
           kind,
+          fileName,
           code,
           uid,
           url,
@@ -770,12 +811,14 @@ export class QqOfficialAdapter extends BaseAdapter<QqOfficialAdapterConfig> {
         }
         await this.sendC2C(
           sender,
-          `QQ 附带了文字或其他内容，尚未发送。仅发送${isVideo ? '视频' : '图片'}给 ${label}？请在 2 分钟内回复：\n/${kind} ${code}`,
+          `QQ 附带了文字或其他内容，尚未发送。仅发送${noun}给 ${label}？请在 2 分钟内回复：\n/${kind} ${code}`,
           evt.id,
         )
         return
       }
-      if (isVideo) {
+      if (kind === 'file') {
+        await this.#sendFile(sender, evt.id, uid, url, fileName, link?.conversationId)
+      } else if (isVideo) {
         await this.#sendVideo(sender, evt.id, uid, url, link?.conversationId)
       } else {
         await this.#sendImage(sender, evt.id, uid, url, link?.conversationId)

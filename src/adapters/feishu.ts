@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import http, { type Server } from 'node:http'
 import path from 'node:path'
 import type { FeishuAdapterConfig } from '../config.js'
-import { downloadExternalImage, downloadExternalVideo } from '../core/share-media.js'
+import { downloadExternalFile, downloadExternalImage, downloadExternalVideo } from '../core/share-media.js'
 import type { FetchLike, InboundEvent, OutboundMedia, SystemAlert } from '../types.js'
 import { BaseAdapter, type BaseAdapterOptions, formatOutboundConfirmation, isBilibiliVideoLinkText } from './base.js'
 
@@ -219,13 +219,6 @@ export class FeishuAdapter extends BaseAdapter<FeishuAdapterConfig> {
       const isImage = msg.message_type === 'image'
       const fileKey = isImage ? parsed.image_key : parsed.file_key
       if (!fileKey || !msg.message_id) return
-      if (
-        msg.message_type === 'file' &&
-        parsed.file_name &&
-        !/\.(?:mp4|mov|m4v|png|jpe?g|gif|webp)$/i.test(parsed.file_name)
-      ) {
-        return
-      }
       const isVideo =
         msg.message_type === 'media' ||
         (msg.message_type === 'file' && /\.(?:mp4|mov|m4v)$/i.test(parsed.file_name || ''))
@@ -249,7 +242,13 @@ export class FeishuAdapter extends BaseAdapter<FeishuAdapterConfig> {
         const resourceUrl = `${FEISHU_API}/im/v1/messages/${encodeURIComponent(msg.message_id)}/resources/${encodeURIComponent(fileKey)}?type=${resType}`
         const headers = { Authorization: `Bearer ${token}` }
         let media: OutboundMedia
-        if (isVideo) {
+        if (msg.message_type === 'file' && !isVideo && !/\.(?:png|jpe?g|gif|webp)$/i.test(parsed.file_name || '')) {
+          media = await downloadExternalFile(resourceUrl, parsed.file_name, {
+            fetchImpl: this.fetchImpl,
+            headers,
+            allowedUrl: isAllowedFeishuResourceUrl,
+          })
+        } else if (isVideo) {
           const video = await downloadExternalVideo(
             resourceUrl,
             path.join(this.rootConfig.dataDir || './data', 'feishu-media'),

@@ -18,7 +18,13 @@ import type {
 import { downloadBilibiliVideo, fetchBilibiliVideoInfo, resolveBilibiliVideoLink } from './bilibili-media.js'
 import type { MessageBus } from './bus.js'
 import { formatDynamicCard } from './dynamic-card.js'
-import { downloadQqImage, downloadQqVideo, parseShareCardMetadata, resolveShareMedia } from './share-media.js'
+import {
+  downloadQqFile,
+  downloadQqImage,
+  downloadQqVideo,
+  parseShareCardMetadata,
+  resolveShareMedia,
+} from './share-media.js'
 import type { BridgeStore } from './store.js'
 import { type CdpInspectResult, inspectCdpSession, sendMediaViaWebCdp, sendViaWebCdp } from './web-driver.js'
 
@@ -376,25 +382,32 @@ export class DouyinGateway implements GatewayLike {
     }
     const text = String(req.text || '').trim()
     const dy = this.config.douyin
+    if (
+      req.qqFile &&
+      (req.media ||
+        req.qqImageUrl ||
+        req.qqVideoUrl ||
+        text ||
+        req.source !== 'qqOfficial' ||
+        (req.conversationId && req.conversationId !== peer.conversationId))
+    )
+      throw new Error('invalid QQ file request')
     if (req.media) {
       if (req.conversationId && req.conversationId !== peer.conversationId) {
         throw new Error('invalid media destination')
       }
-      if (req.media.kind === 'image') {
+      if (req.media.kind === 'image' || req.media.kind === 'file') {
         if (!req.media.buffer || !req.media.mimeType || !req.media.fileName) {
-          throw new Error('invalid outbound image payload')
+          throw new Error('invalid outbound attachment payload')
         }
+        const payload = { buffer: req.media.buffer, mimeType: req.media.mimeType, name: req.media.fileName }
         const result = await this.sendMediaFn({
           cdpUrl: dy.cdpUrl,
           pageUrlPrefix: dy.pageUrlPrefix,
           address: peer.address,
           uid: peer.uid,
           owner: this.ownerUid,
-          image: {
-            buffer: req.media.buffer,
-            mimeType: req.media.mimeType,
-            name: req.media.fileName,
-          },
+          ...(req.media.kind === 'file' ? { file: payload } : { image: payload }),
           client: this.client,
           dryRun: Boolean(req.dryRun),
           verifyDelivery: true,
@@ -407,7 +420,7 @@ export class DouyinGateway implements GatewayLike {
           conversationId: peer.conversationId,
           serverMessageId: result.serverMessageId || null,
           dryRun: Boolean(result.dryRun),
-          mediaKind: 'image',
+          mediaKind: req.media.kind,
         }
       }
       const videoPath = req.media.filePath
@@ -440,7 +453,7 @@ export class DouyinGateway implements GatewayLike {
         }
       }
     }
-    if (req.qqImageUrl) {
+    if (req.qqImageUrl || req.qqFile) {
       if (
         text ||
         req.qqVideoUrl ||
@@ -449,14 +462,16 @@ export class DouyinGateway implements GatewayLike {
       ) {
         throw new Error('invalid QQ image request')
       }
-      const image = await downloadQqImage(req.qqImageUrl, this.fetchImpl)
+      const attachment = req.qqFile
+        ? { file: await downloadQqFile(req.qqFile, this.fetchImpl) }
+        : { image: await downloadQqImage(req.qqImageUrl ?? '', this.fetchImpl) }
       const result = await this.sendMediaFn({
         cdpUrl: dy.cdpUrl,
         pageUrlPrefix: dy.pageUrlPrefix,
         address: peer.address,
         uid: peer.uid,
         owner: this.ownerUid,
-        image,
+        ...attachment,
         client: this.client,
         dryRun: Boolean(req.dryRun),
         verifyDelivery: true,
@@ -469,7 +484,7 @@ export class DouyinGateway implements GatewayLike {
         conversationId: peer.conversationId,
         serverMessageId: result.serverMessageId || null,
         dryRun: Boolean(result.dryRun),
-        mediaKind: 'image',
+        mediaKind: req.qqFile ? 'file' : 'image',
       }
     }
     if (req.qqVideoUrl) {

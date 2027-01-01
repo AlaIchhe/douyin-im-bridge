@@ -48,6 +48,60 @@ it('repairs inherited push IDs only in verified private rooms before mute and re
   }
 })
 
+it('passes files to the verified uploader without treating them as videos', async () => {
+  const store = new BridgeStore(':memory:')
+  const bus = new MessageBus({ store, sendMinIntervalMs: 0 })
+  const sendMediaFn = vi.fn(async () => ({ statusCode: 0, dryRun: true }))
+  const ownerUid = '1000000000000001'
+  const uid = '123456789012'
+  const conversationId = `0:1:${uid}:${ownerUid}`
+  const gateway = new DouyinGateway({
+    config: parseConfig({}),
+    bus,
+    store,
+    sendMediaFn,
+    log: () => {},
+    inspectFn: async () => ({ reachable: true, loggedIn: true, ownerUid, cookieHeader: 'test=1' }),
+  })
+  vi.spyOn(ImClient.prototype, 'start').mockResolvedValue(undefined)
+  vi.spyOn(ImClient.prototype, 'stop').mockImplementation(() => {})
+  vi.spyOn(ImClient.prototype, 'getFriendList').mockResolvedValue([
+    { uid, nickname: 'Alice', conversationId, conversationShortId: '991' },
+  ] as Awaited<ReturnType<ImClient['getFriendList']>>)
+  try {
+    await gateway.start()
+    const req = {
+      uid,
+      conversationId,
+      source: 'telegram',
+      text: '',
+      dryRun: true,
+      verifyDelivery: false,
+      media: {
+        kind: 'file' as const,
+        fileName: 'a.txt',
+        mimeType: 'application/octet-stream',
+        buffer: Buffer.from('abc'),
+      },
+    }
+    await expect(bus.enqueueOutbound(req)).resolves.toMatchObject({ mediaKind: 'file', dryRun: true })
+    expect(sendMediaFn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        uid,
+        dryRun: true,
+        verifyDelivery: true,
+        file: { name: 'a.txt', buffer: req.media.buffer, mimeType: req.media.mimeType },
+      }),
+    )
+    await expect(bus.enqueueOutbound({ ...req, conversationId: '0:1:100:999' })).rejects.toThrow()
+    expect(sendMediaFn).toHaveBeenCalledTimes(1)
+  } finally {
+    await gateway.stop()
+    vi.restoreAllMocks()
+    store.close()
+  }
+})
+
 it('matches web names by conversation, preserves SDK names and survives CDP outages', async () => {
   const store = new BridgeStore(':memory:')
   const inspectFn = vi

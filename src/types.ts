@@ -52,8 +52,8 @@ export interface InboundEvent {
 }
 
 export interface OutboundMedia {
-  kind: 'image' | 'video'
-  /** Validated image bytes (for kind === 'image') */
+  kind: 'image' | 'video' | 'file'
+  /** Validated image or file bytes */
   buffer?: Buffer
   mimeType?: string
   fileName?: string
@@ -64,6 +64,7 @@ export interface OutboundMedia {
 }
 
 export interface OutboundRequest {
+  qqFile?: { url: string; name?: string }
   qqImageUrl?: string
   qqVideoUrl?: string
   media?: OutboundMedia
@@ -83,7 +84,7 @@ export interface OutboundResult {
   conversationId: string
   serverMessageId: string | null
   dryRun?: boolean
-  mediaKind?: 'video' | 'image'
+  mediaKind?: 'video' | 'image' | 'file'
   mediaTitle?: string
 }
 

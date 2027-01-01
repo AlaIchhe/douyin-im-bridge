@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { TelegramAdapterConfig } from '../config.js'
 import { SLASH_COMMANDS } from '../core/commands.js'
-import { downloadExternalImage, downloadExternalVideo } from '../core/share-media.js'
+import { downloadExternalFile, downloadExternalImage, downloadExternalVideo } from '../core/share-media.js'
 import type { FetchLike, InboundEvent, OutboundMedia, SystemAlert } from '../types.js'
 import { BaseAdapter, type BaseAdapterOptions, formatOutboundConfirmation, isBilibiliVideoLinkText } from './base.js'
 
@@ -161,7 +161,7 @@ export class TelegramAdapter extends BaseAdapter<TelegramAdapterConfig> {
     }
   }
 
-  #extractIncomingMedia(msg: TelegramMessage): { kind: 'image' | 'video'; fileId: string } | null {
+  #extractIncomingMedia(msg: TelegramMessage): { kind: OutboundMedia['kind']; fileId: string } | null {
     if (Array.isArray(msg.photo) && msg.photo.length > 0) {
       const best = msg.photo[msg.photo.length - 1]
       if (best?.file_id) return { kind: 'image', fileId: best.file_id }
@@ -185,6 +185,7 @@ export class TelegramAdapter extends BaseAdapter<TelegramAdapterConfig> {
       if (/^video\//i.test(mime) || /\.(?:mp4|mov|m4v)$/i.test(name)) {
         return { kind: 'video', fileId: msg.document.file_id }
       }
+      return { kind: 'file', fileId: msg.document.file_id }
     }
     return null
   }
@@ -233,7 +234,12 @@ export class TelegramAdapter extends BaseAdapter<TelegramAdapterConfig> {
         if (!fileMeta?.file_path) throw new Error('Telegram 未返回文件下载路径')
         const fileUrl = this.#fileUrl(fileMeta.file_path)
         let media: OutboundMedia
-        if (incomingMedia.kind === 'image') {
+        if (incomingMedia.kind === 'file') {
+          media = await downloadExternalFile(fileUrl, msg.document?.file_name, {
+            fetchImpl: this.fetchImpl,
+            allowedUrl: (u) => this.#isAllowedTelegramFileUrl(u),
+          })
+        } else if (incomingMedia.kind === 'image') {
           const img = await downloadExternalImage(fileUrl, {
             fetchImpl: this.fetchImpl,
             allowedUrl: (u) => this.#isAllowedTelegramFileUrl(u),

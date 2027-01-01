@@ -2,6 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { type Browser, chromium, type ElementHandle, type Locator, type Page } from 'playwright-core'
 import type { ConversationAddress, HistoryMessage } from '../types.js'
+import { MAX_FILE_BYTES } from './share-media.js'
 
 /**
  * Isolated Douyin web selectors so UI changes can be patched in one place.
@@ -71,6 +72,7 @@ export interface WebMediaSendOptions {
   owner: string
   mediaPath?: string
   image?: { buffer: Buffer; name: string; mimeType: string }
+  file?: { buffer: Buffer; name: string; mimeType: string }
   client?: WebSendClient | null
   dryRun?: boolean
   verifyDelivery?: boolean
@@ -449,8 +451,19 @@ export async function sendViaWebCdp({
   }
 }
 
+export function matchesFileReceipt(content: string | undefined, name: string, size: number): boolean {
+  try {
+    const data = JSON.parse(content || '')
+    const info = data.file_info ?? data.fileInfo ?? data.file ?? data
+    const bytes = info.file_size ?? info.fileSize ?? info.size
+    return (info.file_name ?? info.fileName ?? info.name) === name && (bytes == null || Number(bytes) === size)
+  } catch {
+    return false
+  }
+}
+
 /**
- * Send a local MP4 through the Douyin Web private chat file uploader.
+ * Send an image, file or local MP4 through the Douyin Web private chat file uploader.
  * The uploader opens a confirmation dialog; dryRun attaches and cancels it
  * without clicking send, so recipient and UI checks can be tested safely.
  */
@@ -462,6 +475,7 @@ export async function sendMediaViaWebCdp({
   owner,
   mediaPath = '',
   image,
+  file,
   client = null,
   dryRun = false,
   verifyDelivery = true,
@@ -470,7 +484,12 @@ export async function sendMediaViaWebCdp({
   const id = address?.conversationId
   if (!validAddress(id, owner, uid)) throw new Error('invalid destination')
   let size: number
-  if (image) {
+  if (file) {
+    size = file.buffer.length
+    if (image || mediaPath || !size || size > MAX_FILE_BYTES || !file.name || /[\\/]/.test(file.name))
+      throw new Error('invalid file')
+    if (!dryRun && (!client || !verifyDelivery)) throw new Error('file delivery verification required')
+  } else if (image) {
     size = image.buffer.length
     if (mediaPath || !size || size > 10 * 1024 * 1024 || !/^image\/(jpeg|png|gif|webp)$/.test(image.mimeType))
       throw new Error('invalid image')
@@ -526,11 +545,12 @@ export async function sendMediaViaWebCdp({
 
     const fileInput = room.locator(WEB_SELECTORS.mediaFileInput).first()
     if (!(await fileInput.count())) throw new Error('media upload input not found')
-    const fileName = image?.name ?? path.basename(mediaPath)
+    const payload = image ?? file
+    const fileName = payload?.name ?? path.basename(mediaPath)
     await verifyRecipient()
     if ((await readDraft()) || (await box.locator('img,video').count()))
       throw new Error('draft changed before attachment')
-    if (image) await fileInput.setInputFiles(image)
+    if (payload) await fileInput.setInputFiles(payload)
     else await attachMediaFile(p, fileInput, mediaPath)
     attached = true
     await dialog.waitFor({ state: 'visible', timeout: 15_000 })
@@ -561,7 +581,8 @@ export async function sendMediaViaWebCdp({
             String(x.senderUid) === String(owner) &&
             x.msgId &&
             !beforeIds.has(String(x.msgId)) &&
-            (!image || Number(x.msgType) === 27),
+            (!image || Number(x.msgType) === 27) &&
+            (!file || matchesFileReceipt(x.content, fileName, size)),
         )
         if (match?.msgId) return { statusCode: 0, serverMessageId: String(match.msgId) }
         delay = Math.min(10_000, delay + 1500)
