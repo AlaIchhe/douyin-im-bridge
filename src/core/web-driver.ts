@@ -114,6 +114,7 @@ async function connectToTargetConversation({
     const p = pages[0]
     if (!p) throw new Error('no Douyin tab found')
     p.setDefaultTimeout(5000)
+    await p.bringToFront()
 
     if (await p.locator(WEB_SELECTORS.loginPanel).count()) {
       throw new Error('login required')
@@ -137,7 +138,22 @@ async function connectToTargetConversation({
       if ((await targetRow.evaluate(extractRoomIdFromElement)) !== id) {
         throw new Error('conversation changed before click')
       }
-      await targetRow.click({ timeout: 3000 })
+      // CDP may time out after dispatching the click. Never click again on
+      // an uncertain page: wait for the actual room and verify its identity.
+      try {
+        await targetRow.click({ timeout: 10_000 })
+      } catch (err) {
+        if (!(err instanceof Error && err.name === 'TimeoutError')) throw err
+      }
+      await room.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {
+        throw new Error('未发送：打开抖音会话超时，请稍后重试。')
+      })
+      if (
+        (await room.evaluate(extractRoomIdFromElement)) !== id ||
+        new URL(p.url()).origin !== 'https://www.douyin.com'
+      ) {
+        throw new Error('recipient mismatch')
+      }
     }
 
     const box = room.locator(WEB_SELECTORS.editableBox)
@@ -177,7 +193,12 @@ function extractRoomIdFromElement(el: Node): string | null {
 function findDouyinPages(browser: Browser, pageUrlPrefix = 'https://www.douyin.com/'): Page[] {
   const ctx = browser.contexts()[0]
   if (!ctx) return []
-  return ctx.pages().filter((p) => p.url().startsWith(pageUrlPrefix))
+  // Temporary tabs opened for share downloads may precede the IM tab.
+  const isDetail = (p: Page) => /^\/(?:video|note)\//.test(new URL(p.url()).pathname)
+  return ctx
+    .pages()
+    .filter((p) => p.url().startsWith(pageUrlPrefix))
+    .sort((a, b) => Number(isDetail(a)) - Number(isDetail(b)))
 }
 
 /**
